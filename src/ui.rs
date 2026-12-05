@@ -18,8 +18,11 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const WIDTH: f32 = 440.0;
-const PAD: f32 = 22.0;
+const WIDTH: f32 = 860.0;
+const PAD: f32 = 24.0;
+/// The left column (the video); the right one (settings) takes the rest
+const LEFT_W: f32 = 440.0;
+const GAP: f32 = 40.0;
 
 const BG: Color32 = Color32::from_rgb(24, 24, 27);
 const CARD: Color32 = Color32::from_rgb(36, 36, 41);
@@ -36,7 +39,7 @@ const RED: Color32 = Color32::from_rgb(240, 96, 96);
 pub fn run() {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
-        .with_inner_size([WIDTH, 760.0])
+        .with_inner_size([WIDTH, 560.0])
         .with_resizable(false)
         .with_maximize_button(false)
         .with_drag_and_drop(true);
@@ -145,7 +148,7 @@ impl SettingsApp {
             thumb_for: String::new(),
             thumb_rx: None,
             screen,
-            height: 760.0,
+            height: 560.0,
             pos: None,
             duration: 0.0,
             drag: None,
@@ -331,6 +334,8 @@ impl eframe::App for SettingsApp {
         y += 48.0;
 
         // ── Preview: how the video fills the main screen ──
+        let top = y;
+        let w = LEFT_W;
         let card = Rect::from_min_size(pos2(left, y), vec2(w, (w * self.screen[1] / self.screen[0]).clamp(w * 0.4, w * 0.75)));
         let r = ui.interact(card, ui.scope_id().with("card"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         ui.painter().rect_filled(card, 12.0, SCREEN);
@@ -409,7 +414,12 @@ impl eframe::App for SettingsApp {
                 self.state = ask_engine(MSG_TOGGLE, 0);
             }
         }
-        y += 40.0 + 26.0;
+        let left_end = y + 40.0;
+
+        // ── Right column: settings ──
+        let left = full.left() + PAD + LEFT_W + GAP;
+        let w = WIDTH - PAD * 2.0 - LEFT_W - GAP;
+        let mut y = top + 2.0;
 
         // ── Scaling ──
         label(ui, pos2(left, y), "Scaling");
@@ -497,29 +507,38 @@ impl eframe::App for SettingsApp {
 
         // ── Switches ──
         let cover = self.s.pause_when_covered;
-        if switch_row(ui, pos2(left, y), w, "cover", "Pause when a window covers the desktop", "Saves power while a game or app fills the screen.", cover, accent) {
+        let (clicked, h) = switch_row(ui, pos2(left, y), w, "cover", "Pause behind full-screen apps", "Saves power while a game or a maximized window is in front.", cover, accent);
+        if clicked {
             self.apply(|s| s.pause_when_covered = !cover);
         }
-        y += 54.0;
+        y += h + 14.0;
         let resume = self.s.resume;
-        if switch_row(ui, pos2(left, y), w, "resume", "Continue where it left off", "After a restart the video picks up from the same spot.", resume, accent) {
+        let (clicked, h) = switch_row(ui, pos2(left, y), w, "resume", "Continue where it left off", "After a restart the video picks up from the same spot.", resume, accent);
+        if clicked {
             self.apply(|s| s.resume = !resume);
         }
-        y += 54.0;
+        y += h + 14.0;
         let auto = self.autostart;
-        if switch_row(ui, pos2(left, y), w, "auto", "Start with Windows", "Your video wallpaper comes back after a restart.", auto, accent) {
+        let (clicked, h) = switch_row(ui, pos2(left, y), w, "auto", "Start with Windows", "Your video wallpaper comes back after a restart.", auto, accent);
+        if clicked {
             crate::autostart::set(!auto);
             self.autostart = crate::autostart::is_on();
         }
-        y += 54.0 + 8.0;
+        y += h;
+        let right_end = y;
 
-        // ── Footer ──
+        // ── Footer, across both columns ──
+        let left = full.left() + PAD;
+        let w = WIDTH - PAD * 2.0;
+        let mut y = left_end.max(right_end) + 24.0;
+        // (the line between the two columns)
+        ui.painter().vline(left + LEFT_W + GAP / 2.0, top..=left_end.max(right_end), Stroke::new(1.0, Color32::from_rgb(40, 40, 46)));
         ui.painter().hline(left..=left + w, y, Stroke::new(1.0, Color32::from_rgb(44, 44, 50)));
         y += 14.0;
-        let note = ui.painter().layout("Closing this window keeps the video playing.".to_owned(), font(11.5, Weight::Regular), FAINT, w * 0.52);
+        let note = ui.painter().layout("Closing this window keeps the video playing.".to_owned(), font(11.5, Weight::Regular), FAINT, LEFT_W);
         let nh = note.size().y;
         ui.painter().galley(pos2(left, y + (34.0 - nh) / 2.0), note, FAINT);
-        let quit = Rect::from_min_max(pos2(left + w * 0.56, y), pos2(left + w, y + 34.0));
+        let quit = Rect::from_min_max(pos2(left + w - 200.0, y), pos2(left + w, y + 34.0));
         if self.state != 0 && quiet_button(ui, quit, "quit", "Quit & restore wallpaper") {
             ask_engine(MSG_QUIT, 0);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -826,23 +845,26 @@ fn keycaps(ui: &egui::Ui, left_center: egui::Pos2, combo: &str) {
     }
 }
 
-/// A row with a title, a smaller line under it and an on/off switch. True when
-/// clicked (anywhere on the row).
+/// A row with a title, a smaller line under it (wrapped) and an on/off
+/// switch. Returns (clicked anywhere on the row, the row's height).
 #[allow(clippy::too_many_arguments)]
-fn switch_row(ui: &egui::Ui, at: egui::Pos2, w: f32, id: &str, title: &str, sub: &str, on: bool, accent: Color32) -> bool {
-    let row = Rect::from_min_size(at, vec2(w, 44.0));
+fn switch_row(ui: &egui::Ui, at: egui::Pos2, w: f32, id: &str, title: &str, sub: &str, on: bool, accent: Color32) -> (bool, f32) {
+    let text_w = w - 60.0;
+    let sg = ui.painter().layout(sub.to_owned(), font(12.0, Weight::Regular), FAINT, text_w);
+    let h = 24.0 + sg.size().y;
+    let row = Rect::from_min_size(at, vec2(w, h));
     let resp = ui.interact(row, ui.scope_id().with(id), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     let p = ui.painter();
-    p.text(at + vec2(0.0, 2.0), Align2::LEFT_TOP, title, font(14.0, Weight::Medium), TEXT);
-    let sg = one_line(ui, sub.to_owned(), font(12.0, Weight::Regular), FAINT, w - 64.0);
+    let tg = one_line(ui, title.to_owned(), font(14.0, Weight::Medium), TEXT, text_w);
+    p.galley(at + vec2(0.0, 2.0), tg, TEXT);
     p.galley(at + vec2(0.0, 24.0), sg, FAINT);
     let t = ui.ctx().animate_bool_with_time(ui.scope_id().with((id, "anim")), on, 0.12);
-    let track = Rect::from_min_size(pos2(row.right() - 42.0, row.center().y - 11.0), vec2(42.0, 22.0));
+    let track = Rect::from_min_size(pos2(row.right() - 42.0, row.top() + 12.0), vec2(42.0, 22.0));
     let off_fill = if resp.hovered() { Color32::from_rgb(70, 70, 78) } else { Color32::from_rgb(60, 60, 68) };
     p.rect_filled(track, 11.0, off_fill.lerp_to_gamma(accent, t));
     let kx = track.left() + 11.0 + t * 20.0;
     p.circle_filled(pos2(kx, track.center().y), 8.0, Color32::WHITE);
-    resp.clicked()
+    (resp.clicked(), h)
 }
 
 /// Windows' Open dialog for a video (None if cancelled)

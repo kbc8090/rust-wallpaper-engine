@@ -60,6 +60,10 @@ https://github.com/kbc8090/rust-mediaplayer (same build setup and habits).
   video frame can stick). If he picked a new picture meanwhile, that stays.
 - **Shortcut:** RegisterHotKey on the engine window; the settings window
   sends MSG_HOTKEY_OFF while a new one is typed, then MSG_RELOAD.
+- **Settings window layout** (Kyle's ask, Dec 2026: one column got too
+  tall): 860 px wide, two columns. Left (440 px): preview, name, seek bar,
+  Choose / Pause. Right: scaling, shortcut, the three switches. Footer
+  across both (note + Quit). The height follows the content.
 - **Seek bar** (settings window, `ui.rs` `seek_bar`): above the line = seek
   (keyframe seeks every 80 ms while dragging, an exact one on release, then a
   new preview at that spot); the two tabs under it = the loop (mpv
