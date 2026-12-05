@@ -14,6 +14,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, GetStockObject, MonitorFromWindow, BLACK_BRUSH, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONULL,
 };
@@ -388,10 +389,10 @@ impl Engine {
             }
             return;
         }
-        let covered = covered_screen();
+        let covered = covered_screens();
         let mut changed = false;
         for i in 0..self.screens.len() {
-            let c = covered.is_some_and(|r| same_rect(r, self.screens[i].rect));
+            let c = covered.iter().any(|&r| same_rect(r, self.screens[i].rect));
             changed |= c != self.screens[i].covered;
             self.screens[i].covered = c;
             let paused = self.paused_for(c);
@@ -643,40 +644,74 @@ fn show_menu(hwnd: HWND) {
     }
 }
 
-/// The screen the foreground window covers (full screen or maximized), if any
-fn covered_screen() -> Option<RECT> {
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_null() || IsIconic(fg) != 0 || IsWindowVisible(fg) == 0 {
-            return None;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(fg, &mut pid);
-        if pid == GetCurrentProcessId() {
-            return None;
-        }
-        // The desktop itself and the taskbar don't count
-        let mut class = [0u16; 64];
-        let n = GetClassNameW(fg, class.as_mut_ptr(), class.len() as i32);
-        let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
-        if ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"].contains(&class.as_str()) {
-            return None;
-        }
-        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
-        if mon.is_null() {
-            return None;
-        }
-        let mut info: MONITORINFO = std::mem::zeroed();
-        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(mon, &mut info) == 0 {
-            return None;
-        }
-        let mut w = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        GetWindowRect(fg, &mut w);
-        let m = info.rcMonitor;
-        let full = w.left <= m.left && w.top <= m.top && w.right >= m.right && w.bottom >= m.bottom;
-        (full || IsZoomed(fg) != 0).then_some(m)
+/// The screens hidden behind a window: one that's maximized there, or covers
+/// it entirely (full screen). Every window counts, not only the one in front:
+/// with a full-screen browser on each monitor, both screens are hidden.
+///
+/// Not counted: minimized and hidden windows; "cloaked" ones (Windows 10 keeps
+/// closed Store apps and other virtual desktops' windows "visible" but
+/// cloaked); click-through overlays (game/driver overlays, WS_EX_TRANSPARENT),
+/// fully see-through layered windows and tool windows; the desktop, taskbars
+/// and this program's own windows.
+fn covered_screens() -> Vec<RECT> {
+    struct Found {
+        me: u32,
+        screens: Vec<RECT>,
     }
+    unsafe extern "system" fn each(w: HWND, lp: LPARAM) -> BOOL {
+        unsafe {
+            let f = &mut *(lp as *mut Found);
+            if IsWindowVisible(w) == 0 || IsIconic(w) != 0 {
+                return 1;
+            }
+            let ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
+            if ex & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW) != 0 {
+                return 1;
+            }
+            // A layered window made fully see-through hides nothing
+            if ex & WS_EX_LAYERED != 0 {
+                let (mut alpha, mut flags) = (255u8, 0u32);
+                if GetLayeredWindowAttributes(w, null_mut(), &mut alpha, &mut flags) != 0 && flags & LWA_ALPHA != 0 && alpha == 0 {
+                    return 1;
+                }
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(w, DWMWA_CLOAKED as u32, &mut cloaked as *mut u32 as *mut _, 4) == 0 && cloaked != 0 {
+                return 1;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(w, &mut pid);
+            if pid == f.me {
+                return 1;
+            }
+            let mut class = [0u16; 64];
+            let n = GetClassNameW(w, class.as_mut_ptr(), class.len() as i32);
+            let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+            if ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"].contains(&class.as_str()) {
+                return 1;
+            }
+            let mon = MonitorFromWindow(w, MONITOR_DEFAULTTONULL);
+            if mon.is_null() {
+                return 1;
+            }
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(mon, &mut info) == 0 {
+                return 1;
+            }
+            let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            GetWindowRect(w, &mut r);
+            let m = info.rcMonitor;
+            let full = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
+            if (full || IsZoomed(w) != 0) && !f.screens.iter().any(|&s| same_rect(s, m)) {
+                f.screens.push(m);
+            }
+        }
+        1
+    }
+    let mut f = Found { me: unsafe { GetCurrentProcessId() }, screens: Vec::new() };
+    unsafe { EnumWindows(Some(each), &mut f as *mut Found as LPARAM) };
+    f.screens
 }
 
 fn same_rect(a: RECT, b: RECT) -> bool {

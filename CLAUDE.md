@@ -51,8 +51,12 @@ https://github.com/kbc8090/rust-mediaplayer (same build setup and habits).
   (`aid=no`, `ao=null`), `loop-file=inf`, `stop-screensaver=no`. Scaling:
   Fill = panscan 1, Fit = panscan 0, Stretch = keepaspect no, Center =
   video-unscaled downscale-big.
-- **Pause when covered:** every second, the foreground window is checked; if
-  it's maximized or covers its whole screen, that screen's player pauses.
+- **Pause when covered:** every second, every top-level window is checked
+  (`covered_screens`): a screen with a maximized or full-screen window on it
+  pauses. Not only the foreground one: Kyle had full-screen browsers on both
+  monitors and the unfocused one kept playing (20% GPU). Skipped: minimized,
+  cloaked (DWM), click-through (WS_EX_TRANSPARENT), see-through layered and
+  tool windows, the shell's own windows, ours.
 - **The Windows wallpaper** (`wallpaper.rs`) is never replaced: the video
   covers it. At start its path is saved (and the picture copied to
   `%APPDATA%\rust-wallpaper-engine\saved-wallpaper.*`); on quit it's set
@@ -83,7 +87,7 @@ https://github.com/kbc8090/rust-mediaplayer (same build setup and habits).
   a 344 MB file never fits). The details line says "GPU decoding" or "CPU
   decoding" (`hwdec-current`): CPU decoding costs more memory and CPU, so
   check it first when usage looks high. Kyle measured ~160 MB with a 1080p
-  Pexels clip before the buffer change (Dec 2026).
+  Pexels clip before the buffer change, 73.5 MB after (Dec 2026).
 - **Icon:** "Sunset" (Kyle's pick from six mockups, Dec 2026): a landscape
   in orange/pink with a cream sun and purple mountains. Drawn by a Pillow
   script (not in the repo); `assets/icon.ico` has 16–256 px.
