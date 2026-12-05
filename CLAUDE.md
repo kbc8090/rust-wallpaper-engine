@@ -1,6 +1,6 @@
 # Notes for Claude
 
-Rust Wallpaper: a video as the Windows desktop wallpaper, playing behind the
+Rusty Wallpaper Engine: a video as the Windows desktop wallpaper, playing behind the
 desktop icons, looped and silent. Rust, libmpv (libmpv2 crate 7.x) drawing
 straight into the wallpaper window (Direct3D 11, hardware decoding), eframe/egui
 0.38 for the settings window. The owner is Kyle. Sister project:

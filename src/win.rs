@@ -6,7 +6,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, MessageBoxW, SendMessageTimeoutW, MB_ICONERROR, SMTO_ABORTIFHUNG, WM_APP,
 };
 
-pub const APP_NAME: &str = "Rust Wallpaper";
+pub const APP_NAME: &str = "Rusty Wallpaper Engine";
 
 /// Window class of the engine's hidden window (the settings window finds the
 /// engine by it)
@@ -100,11 +100,11 @@ pub fn libmpv_loads(tell: bool) -> bool {
         error_box(&if there {
             format!(
                 "{name} is in the program's folder but Windows couldn't load it. It may be damaged.\n\n\
-                 Download Rust Wallpaper again, and keep {name} in the same folder as RustWallpaper.exe."
+                 Download Rusty Wallpaper Engine again, and keep {name} in the same folder as RustWallpaper.exe."
             )
         } else {
             format!(
-                "{name} is missing.\n\nRust Wallpaper plays videos with libmpv, which comes as {name} in \
+                "{name} is missing.\n\nRusty Wallpaper Engine plays videos with libmpv, which comes as {name} in \
                  the same download. Put it back in the same folder as RustWallpaper.exe and start it again."
             )
         });

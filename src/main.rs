@@ -1,4 +1,4 @@
-//! Rust Wallpaper: a video as the Windows desktop wallpaper.
+//! Rusty Wallpaper Engine: a video as the Windows desktop wallpaper.
 //!
 //! One .exe, run two ways:
 //! - plain: the engine (engine.rs), which stays in the background with a tray
@@ -39,7 +39,7 @@ fn main() {
         if !settings_window {
             wallpaper::restore();
         }
-        win::error_box(&format!("Rust Wallpaper hit an error and has to close:\n\n{info}"));
+        win::error_box(&format!("Rusty Wallpaper Engine hit an error and has to close:\n\n{info}"));
     }));
     if settings_window {
         ui::run();
@@ -50,5 +50,5 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("Rust Wallpaper runs on Windows only.");
+    eprintln!("Rusty Wallpaper Engine runs on Windows only.");
 }

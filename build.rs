@@ -21,8 +21,8 @@ fn main() {
     {
         let mut res = winresource::WindowsResource::new();
         res.set_icon_with_id("assets/icon.ico", "1");
-        res.set("FileDescription", "Rust Wallpaper");
-        res.set("ProductName", "Rust Wallpaper");
+        res.set("FileDescription", "Rusty Wallpaper Engine");
+        res.set("ProductName", "Rusty Wallpaper Engine");
         res.set("InternalName", "RustWallpaper");
         res.set("OriginalFilename", "RustWallpaper.exe");
         if let Err(e) = res.compile() {

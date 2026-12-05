@@ -2,7 +2,7 @@
 
 <img src="assets/icon.png" width="96" alt="">
 
-# Rust Wallpaper
+# Rusty Wallpaper Engine
 
 **A video as your Windows desktop wallpaper. Light, silent, looping, built on mpv.**
 
