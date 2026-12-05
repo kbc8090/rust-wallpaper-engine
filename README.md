@@ -27,8 +27,8 @@ same folder.
 - **Any video as the wallpaper**, playing behind your desktop icons, on every screen.
   It loops forever with no sound.
 - **Fill, Fit, Stretch or Center**, to choose how the video fills the screen.
-- **A seek bar** in the settings window: drag it and the wallpaper jumps there. Two markers
-  under it loop just part of the video (the file itself is never changed).
+- **A seek bar** in the settings window: drag it and the wallpaper jumps there. Two handles
+  on it loop just part of the video (the file itself is never changed).
 - **Continues where it left off** after a restart, instead of from the beginning.
 - **Tray icon.** Left-click opens the settings, right-click opens a quick menu: pause, scaling,
   start with Windows, quit.
