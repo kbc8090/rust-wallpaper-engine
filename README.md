@@ -10,7 +10,7 @@
 
 <!-- SCREENSHOT: the settings window with a video chosen (the preview, seek bar
      and switches showing). Just the window, PNG, saved as docs/settings.png. -->
-<img src="docs/settings.png" width="440" alt="The settings window: a preview of the video, the seek bar, scaling and the shortcut">
+<img src="docs/settings.png" width="860" alt="The settings window: a preview of the video, the seek bar, scaling and the shortcut">
 
 </div>
 
