@@ -66,7 +66,9 @@ https://github.com/kbc8090/rust-mediaplayer (same build setup and habits).
   across both (note + Quit). The height follows the content.
 - **Seek bar** (settings window, `ui.rs` `seek_bar`): above the line = seek
   (keyframe seeks every 80 ms while dragging, an exact one on release, then a
-  new preview at that spot); the two tabs under it = the loop (mpv
+  new preview at that spot); the two loop handles = small upright capsules on the line (Kyle's pick, "A",
+  from four mockups, Dec 2026; a handle is grabbed when the pointer is within
+  7 px of it and nearer to it than to the playhead) = the loop (mpv
   `ab-loop-a`/`ab-loop-b`, settings `loop_start`/`loop_end`, 0 = file
   start/end). Seeks are kept inside the loop (mpv only loops when it *passes*
   B). The engine answers MSG_POSITION / MSG_DURATION in ms; the window asks

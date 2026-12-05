@@ -555,12 +555,12 @@ impl eframe::App for SettingsApp {
 }
 
 impl SettingsApp {
-    /// The seek bar under the preview, with the loop markers below it. Returns
-    /// the y under it.
+    /// The seek bar under the preview, with the two loop handles on it.
+    /// Returns the y under it.
     ///
-    /// - Above the line: click or drag to move the wallpaper to that moment.
-    /// - The two little markers under the line: drag them to loop only the
-    ///   part between them.
+    /// - Click or drag the bar: the wallpaper moves to that moment.
+    /// - Drag one of the two handles (small upright capsules): only the part
+    ///   between them loops.
     fn seek_bar(&mut self, ui: &egui::Ui, ctx: &egui::Context, left: f32, y: f32, w: f32) -> f32 {
         let dur = self.duration;
         let accent = self.accent;
@@ -578,28 +578,30 @@ impl SettingsApp {
         let x_of = |t: f64| left + (t / dur).clamp(0.0, 1.0) as f32 * w;
         let t_of = |x: f32| ((x - left) / w).clamp(0.0, 1.0) as f64 * dur;
 
-        let area = Rect::from_min_size(pos2(left - 6.0, y), vec2(w + 12.0, 30.0));
-        let line_y = y + 9.0;
+        let area = Rect::from_min_size(pos2(left - 8.0, y), vec2(w + 16.0, 26.0));
+        let line_y = y + 12.0;
         let resp = ui.interact(area, ui.scope_id().with("seek"), Sense::click_and_drag());
         let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
-        // Lower part: the markers; upper part: the line
-        let on_markers = |p: egui::Pos2| p.y > line_y + 5.0;
-        let nearest_marker = |p: egui::Pos2| {
-            let (da, db) = ((p.x - x_of(a)).abs(), (p.x - x_of(b)).abs());
-            if da <= db { (true, da) } else { (false, db) }
+        // The handle under the pointer, if any: (start handle?). A handle wins
+        // when the pointer is close to it and closer to it than to the playhead
+        // (so the playhead can still be grabbed where the two meet).
+        let handle_at = |p: egui::Pos2| -> Option<bool> {
+            let (da, db, dh) = ((p.x - x_of(a)).abs(), (p.x - x_of(b)).abs(), (p.x - x_of(head)).abs());
+            let (start, d) = if da <= db { (true, da) } else { (false, db) };
+            (d < 7.0 && d < dh).then_some(start)
         };
         if let Some(p) = resp.hover_pos() {
-            let over_marker = on_markers(p) && nearest_marker(p).1 < 12.0;
-            ctx.set_cursor_icon(if over_marker { CursorIcon::ResizeHorizontal } else { CursorIcon::PointingHand });
+            let over_handle = self.drag.is_none() && handle_at(p).is_some() || matches!(self.drag, Some(Drag::LoopStart(_) | Drag::LoopEnd(_)));
+            ctx.set_cursor_icon(if over_handle { CursorIcon::ResizeHorizontal } else { CursorIcon::PointingHand });
         }
 
         // Start dragging
         if resp.drag_started() {
             if let Some(p) = pointer {
-                self.drag = Some(match (on_markers(p), nearest_marker(p)) {
-                    (true, (true, d)) if d < 14.0 => Drag::LoopStart(a),
-                    (true, (false, d)) if d < 14.0 => Drag::LoopEnd(b),
-                    _ => Drag::Head(t_of(p.x).clamp(a, b)),
+                self.drag = Some(match handle_at(p) {
+                    Some(true) => Drag::LoopStart(a),
+                    Some(false) => Drag::LoopEnd(b),
+                    None => Drag::Head(t_of(p.x).clamp(a, b)),
                 });
             }
         }
@@ -631,7 +633,7 @@ impl SettingsApp {
             }
             self.read_position();
         } else if resp.clicked() {
-            if let Some(p) = pointer.filter(|p| !on_markers(*p)) {
+            if let Some(p) = pointer.filter(|p| handle_at(*p).is_none()) {
                 self.seek_to(ctx, t_of(p.x).clamp(a, b));
             }
         }
@@ -645,28 +647,26 @@ impl SettingsApp {
         track(left, left + w, Color32::from_rgb(46, 46, 52));
         track(xa, xb, Color32::from_rgb(78, 78, 88));
         track(xa, xh.clamp(xa, xb), accent);
-        // The markers: a thin line through the bar and a tab under it
+        // The loop handles: small upright capsules on the line (dimmer while the
+        // whole video loops, white while grabbed or under the pointer)
         let looped = self.s.loop_start > 0.0 || self.s.loop_end > 0.0 || matches!(self.drag, Some(Drag::LoopStart(_) | Drag::LoopEnd(_)));
-        for (x, which) in [(xa, true), (xb, false)] {
-            let hot = pointer.is_some_and(|q| on_markers(q) && nearest_marker(q).0 == which && nearest_marker(q).1 < 12.0)
-                || matches!((self.drag, which), (Some(Drag::LoopStart(_)), true) | (Some(Drag::LoopEnd(_)), false));
-            let c = if hot { Color32::WHITE } else if looped { Color32::from_rgb(200, 200, 210) } else { Color32::from_rgb(120, 120, 130) };
-            p.rect_filled(Rect::from_min_max(pos2(x - 1.0, line_y - 6.0), pos2(x + 1.0, line_y + 6.0)), 1.0, c);
-            let tab = if which {
-                vec![pos2(x - 1.0, line_y + 6.0), pos2(x + 7.0, line_y + 6.0), pos2(x + 7.0, line_y + 13.0), pos2(x - 1.0, line_y + 17.0)]
-            } else {
-                vec![pos2(x + 1.0, line_y + 6.0), pos2(x + 1.0, line_y + 17.0), pos2(x - 7.0, line_y + 13.0), pos2(x - 7.0, line_y + 6.0)]
-            };
-            p.add(Shape::convex_polygon(tab, c, Stroke::NONE));
+        let hovered_handle = if self.drag.is_none() && resp.hovered() { resp.hover_pos().and_then(handle_at) } else { None };
+        for (x, start) in [(xa, true), (xb, false)] {
+            let hot = hovered_handle == Some(start)
+                || matches!((self.drag, start), (Some(Drag::LoopStart(_)), true) | (Some(Drag::LoopEnd(_)), false));
+            let c = if hot { Color32::WHITE } else if looped { Color32::from_rgb(215, 215, 222) } else { Color32::from_rgb(140, 140, 150) };
+            let cap = Rect::from_min_max(pos2(x - 3.0, line_y - 10.0), pos2(x + 3.0, line_y + 10.0));
+            p.rect_filled(cap, 3.0, c);
+            p.rect_stroke(cap, 3.0, Stroke::new(1.0, Color32::from_black_alpha(90)), StrokeKind::Outside);
         }
         // The playhead
         let grabbed = matches!(self.drag, Some(Drag::Head(_)));
-        let r = if grabbed || resp.hovered() && pointer.is_some_and(|q| !on_markers(q)) { 7.0 } else { 6.0 };
+        let r = if grabbed || hovered_handle.is_none() && resp.hovered() { 7.0 } else { 6.0 };
         p.circle_filled(pos2(xh, line_y), r, Color32::WHITE);
         p.circle_stroke(pos2(xh, line_y), r, Stroke::new(1.0, Color32::from_black_alpha(80)));
 
         // ── Times under it ──
-        let ty = y + 32.0;
+        let ty = y + 30.0;
         let small = font(11.5, Weight::Medium);
         p.text(pos2(left, ty), Align2::LEFT_TOP, fmt_time(head), small.clone(), DIM);
         p.text(pos2(left + w, ty), Align2::RIGHT_TOP, fmt_time(dur), small.clone(), FAINT);
@@ -674,7 +674,7 @@ impl SettingsApp {
             Some(Drag::LoopStart(t)) => format!("Loop from {}", fmt_time(t)),
             Some(Drag::LoopEnd(t)) => format!("Loop until {}", fmt_time(t)),
             _ if looped => format!("Looping {} – {}", fmt_time(a), fmt_time(b)),
-            _ => "Drag the markers to loop just a part".to_owned(),
+            _ => "Drag the handles to loop just a part".to_owned(),
         };
         let mg = p.layout_no_wrap(middle, font(11.5, Weight::Regular), FAINT);
         let reset_w = if looped && self.drag.is_none() { 52.0 } else { 0.0 };
