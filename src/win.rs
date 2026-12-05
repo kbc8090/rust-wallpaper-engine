@@ -32,6 +32,10 @@ pub const MSG_DURATION: u32 = WM_APP + 17;
 /// Jump to `wparam` milliseconds; `lparam` 1: to that very frame, 0: the
 /// nearest keyframe (quick, while dragging)
 pub const MSG_SEEK: u32 = WM_APP + 18;
+/// Which screens play and which rest: bit 0 = answered, bits 1–6 = how many
+/// screens (main screen first, as `desktop::monitors`), bit 8 + i = screen i
+/// is covered by a window
+pub const MSG_SCREENS: u32 = WM_APP + 19;
 
 /// The engine answered (0 means it didn't)
 pub const STATE_ALIVE: isize = 1;
@@ -40,7 +44,7 @@ pub const STATE_PAUSED: isize = 2;
 pub const STATE_HOTKEY_TAKEN: isize = 4;
 /// The video couldn't be played
 pub const STATE_VIDEO_FAILED: isize = 8;
-/// Paused by itself, because a window covers the desktop
+/// Paused by itself, because windows cover every screen
 pub const STATE_COVERED: isize = 16;
 /// The graphics card decodes the video (not the processor)
 pub const STATE_GPU_DECODING: isize = 32;

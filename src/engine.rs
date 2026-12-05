@@ -4,7 +4,7 @@
 //! a window covers the desktop, and opens the settings window (a separate,
 //! short-lived process, see ui.rs) when the tray icon is clicked.
 
-use crate::desktop;
+use crate::desktop::{self, screen_names};
 use crate::player::{Player, Span};
 use crate::settings::{Scale, Settings};
 use crate::win::*;
@@ -242,6 +242,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             })
             .unwrap_or(0),
             MSG_POSITION => with(|e| e.position().map_or(-1, |t| (t * 1000.0) as isize)).unwrap_or(-1),
+            MSG_SCREENS => with(|e| e.screens_state()).unwrap_or(0),
             MSG_DURATION => with(|e| e.duration().map_or(-1, |d| (d * 1000.0) as isize)).unwrap_or(-1),
             MSG_SEEK => with(|e| {
                 e.seek(wp as f64 / 1000.0, lp != 0);
@@ -520,11 +521,23 @@ impl Engine {
         if self.screens.iter().any(|s| s.player.as_ref().is_some_and(|p| p.failed)) {
             s |= STATE_VIDEO_FAILED;
         }
-        if self.settings.pause_when_covered && self.screens.iter().any(|s| s.covered) {
+        if self.settings.pause_when_covered && !self.screens.is_empty() && self.screens.iter().all(|s| s.covered) {
             s |= STATE_COVERED;
         }
         if self.screens.iter().any(|s| s.player.as_ref().is_some_and(|p| p.hw)) {
             s |= STATE_GPU_DECODING;
+        }
+        s
+    }
+
+    /// See `MSG_SCREENS`
+    fn screens_state(&self) -> isize {
+        let n = self.screens.len().min(23);
+        let mut s = 1 | (n as isize) << 1;
+        for (i, scr) in self.screens.iter().take(n).enumerate() {
+            if scr.covered && self.settings.pause_when_covered {
+                s |= 1 << (8 + i);
+            }
         }
         s
     }
@@ -546,14 +559,24 @@ impl Engine {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let what = if self.user_paused {
-                "Paused"
-            } else if self.screens.iter().any(|s| s.covered) && self.settings.pause_when_covered {
-                "Resting while a window covers the desktop"
+            let covered = |s: &Screen| s.covered && self.settings.pause_when_covered;
+            if self.user_paused {
+                format!("{APP_NAME}\nPaused: {name}")
+            } else if self.screens.len() > 1 && self.screens.iter().any(covered) {
+                // Which screen does what (names as in the settings window)
+                let names = screen_names(&self.screens.iter().map(|s| s.rect).collect::<Vec<_>>());
+                let each: Vec<String> = self
+                    .screens
+                    .iter()
+                    .zip(names)
+                    .map(|(s, n)| format!("{n}: {}", if covered(s) { "resting" } else { "playing" }))
+                    .collect();
+                format!("{APP_NAME}: {name}\n{}", each.join(", "))
+            } else if self.screens.iter().any(covered) {
+                format!("{APP_NAME}\nResting while a window covers the desktop: {name}")
             } else {
-                "Playing"
-            };
-            format!("{APP_NAME}\n{what}: {name}")
+                format!("{APP_NAME}\nPlaying: {name}")
+            }
         };
         let tip: Vec<u16> = tip.encode_utf16().take(d.szTip.len() - 1).collect();
         d.szTip[..tip.len()].copy_from_slice(&tip);
@@ -700,9 +723,10 @@ fn watch_windows() -> Vec<HWINEVENTHOOK> {
 }
 
 /// Windows says a window changed. Only whole top-level windows count (not
-/// the caret, cursor, or controls inside a window). The check runs 150 ms
-/// after the first of a burst: dragging a window sends many, one check covers
-/// them, and while it drags it's checked at most every 150 ms.
+/// the caret, cursor, or controls inside a window). The first of a burst is
+/// checked right away, then once more 100 ms later: the window may still be
+/// on its way (minimizing, a game leaving full screen after Alt+Tab), and
+/// dragging a window sends dozens a second, which that one later check covers.
 unsafe extern "system" fn window_changed(_: HWINEVENTHOOK, _event: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
     if object != OBJID_WINDOW || child != CHILDID_SELF as i32 || hwnd.is_null() {
         return;
@@ -712,7 +736,9 @@ unsafe extern "system" fn window_changed(_: HWINEVENTHOOK, _event: u32, hwnd: HW
             return;
         }
         if !COVER_PENDING.swap(true, Ordering::Relaxed) {
-            SetTimer(MAIN_WINDOW.load(Ordering::Relaxed) as HWND, TIMER_COVER, 150, None);
+            SetTimer(MAIN_WINDOW.load(Ordering::Relaxed) as HWND, TIMER_COVER, 100, None);
+            // (skipped if the engine is busy right now: the later check covers it)
+            with(|e| e.update_covered());
         }
     }
 }

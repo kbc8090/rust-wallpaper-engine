@@ -90,6 +90,9 @@ struct SettingsApp {
     s: Settings,
     /// The engine's `STATE_*` bits (0: not running)
     state: isize,
+    /// Each screen, left to right: its name and whether a window covers it
+    /// (only filled with more than one screen)
+    screens: Vec<(String, bool)>,
     autostart: bool,
     last_poll: Instant,
     /// Waiting for the new shortcut to be pressed
@@ -140,6 +143,7 @@ impl SettingsApp {
         let mut app = SettingsApp {
             s: Settings::load(),
             state: ask_engine(MSG_STATE, 0),
+            screens: read_screens(),
             autostart: crate::autostart::is_on(),
             last_poll: Instant::now(),
             recording: false,
@@ -258,6 +262,7 @@ impl SettingsApp {
         if self.last_poll.elapsed() >= Duration::from_millis(900) {
             self.last_poll = Instant::now();
             self.state = ask_engine(MSG_STATE, 0);
+            self.screens = read_screens();
             self.autostart = crate::autostart::is_on();
             if self.drag.is_none() {
                 self.read_position();
@@ -325,8 +330,15 @@ impl eframe::App for SettingsApp {
 
         // ── Header ──
         ui.painter().text(pos2(left, y), Align2::LEFT_TOP, APP_NAME, font(22.0, Weight::SemiBold), TEXT);
-        let (status, dot) = self.status();
-        let g = ui.painter().layout_no_wrap(status.to_owned(), font(12.0, Weight::Medium), DIM);
+        // (when screens differ, each is listed under the video's name)
+        let (status, dot) = if self.screens_differ() {
+            let n = self.screens.iter().filter(|s| !s.1).count();
+            (format!("Playing on {n} of {}", self.screens.len()), GREEN)
+        } else {
+            let (t, c) = self.status();
+            (t.to_owned(), c)
+        };
+        let g = ui.painter().layout_no_wrap(status, font(12.0, Weight::Medium), DIM);
         let pill = Rect::from_min_size(pos2(left + w - g.size().x - 30.0, y + 3.0), vec2(g.size().x + 30.0, 26.0));
         ui.painter().rect_filled(pill, 13.0, CARD);
         ui.painter().circle_filled(pos2(pill.left() + 14.0, pill.center().y), 4.0, dot);
@@ -383,6 +395,19 @@ impl eframe::App for SettingsApp {
             ui.painter().galley(pos2(left, y), ng, TEXT);
             ui.painter().galley(pos2(left + w - dg.size().x, y + 2.0), dg, FAINT);
             y += 24.0;
+            // Some screens play, others rest: which is which
+            if self.screens_differ() {
+                let mut x = left;
+                for (n, c) in &self.screens {
+                    let (t, dot) = if *c { ("Resting", self.accent) } else { ("Playing", GREEN) };
+                    ui.painter().circle_filled(pos2(x + 4.0, y + 8.5), 3.5, dot);
+                    let g = ui.painter().layout_no_wrap(format!("{n}: {t}"), font(12.0, Weight::Regular), DIM);
+                    let gw = g.size().x;
+                    ui.painter().galley(pos2(x + 13.0, y), g, DIM);
+                    x += 13.0 + gw + 22.0;
+                }
+                y += 22.0;
+            }
             if self.state & STATE_VIDEO_FAILED != 0 {
                 ui.painter().text(pos2(left, y), Align2::LEFT_TOP, "This video couldn't be played.", font(12.0, Weight::Regular), RED);
                 y += 20.0;
@@ -704,6 +729,15 @@ impl SettingsApp {
         self.refresh_thumb(ctx, Some(t), true);
     }
 
+    /// Some screens play and others rest
+    fn screens_differ(&self) -> bool {
+        self.state & STATE_ALIVE != 0
+            && self.state & (STATE_PAUSED | STATE_VIDEO_FAILED) == 0
+            && !self.s.video.is_empty()
+            && self.screens.iter().any(|s| s.1)
+            && self.screens.iter().any(|s| !s.1)
+    }
+
     fn status(&self) -> (&'static str, Color32) {
         if self.state == 0 {
             ("Not running", RED)
@@ -719,6 +753,22 @@ impl SettingsApp {
             ("Playing", GREEN)
         }
     }
+}
+
+/// Which screens play and which rest (see `MSG_SCREENS`), left to right.
+/// Empty with one screen, or if the engine didn't answer.
+fn read_screens() -> Vec<(String, bool)> {
+    let r = ask_engine(MSG_SCREENS, 0);
+    let n = ((r >> 1) & 0x3F) as usize;
+    if r & 1 == 0 || n < 2 {
+        return Vec::new();
+    }
+    let rects = crate::desktop::monitors();
+    let names = if rects.len() == n { crate::desktop::screen_names(&rects) } else { (1..=n).map(|i| format!("Screen {i}")).collect() };
+    let mut list: Vec<(i32, String, bool)> =
+        names.into_iter().enumerate().map(|(i, name)| (rects.get(i).map_or(i as i32, |r| r.left), name, r >> (8 + i) & 1 != 0)).collect();
+    list.sort_by_key(|s| s.0);
+    list.into_iter().map(|(_, n, c)| (n, c)).collect()
 }
 
 /// Where the video goes in the preview `card` for a scaling mode, and the part

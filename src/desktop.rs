@@ -89,3 +89,37 @@ pub fn to_host(host: HWND, r: RECT) -> RECT {
     unsafe { MapWindowPoints(std::ptr::null_mut(), host, pts.as_mut_ptr(), 2) };
     RECT { left: pts[0].x, top: pts[0].y, right: pts[1].x, bottom: pts[1].y }
 }
+
+/// What to call each screen (main screen first, as `monitors`): "Main", then
+/// where each other one sits next to it ("Left", "Right", "Top", "Bottom"),
+/// or "Screen 2", "Screen 3"… when two would get the same name
+pub fn screen_names(rects: &[RECT]) -> Vec<String> {
+    let center = |r: &RECT| ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    let Some(main) = rects.first().map(center) else { return Vec::new() };
+    let side: Vec<&str> = rects
+        .iter()
+        .map(|r| {
+            let (x, y) = center(r);
+            let (dx, dy) = (x - main.0, y - main.1);
+            if (dx, dy) == (0, 0) {
+                "Main"
+            } else if dx.abs() >= dy.abs() {
+                if dx < 0 { "Left" } else { "Right" }
+            } else if dy < 0 {
+                "Top"
+            } else {
+                "Bottom"
+            }
+        })
+        .collect();
+    side.iter()
+        .enumerate()
+        .map(|(i, &n)| {
+            if i > 0 && side.iter().filter(|&&m| m == n).count() > 1 || i > 0 && n == "Main" {
+                format!("Screen {}", i + 1)
+            } else {
+                n.to_owned()
+            }
+        })
+        .collect()
+}
