@@ -20,6 +20,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+use windows_sys::core::GUID;
+use windows_sys::Win32::System::Power::{RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY, POWERBROADCAST_SETTING};
+use windows_sys::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT};
@@ -53,6 +56,10 @@ const ID_SCALE: usize = 10;
 /// wallpaper windows (which were inside Explorer's desktop) are gone
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
+/// "The screens turned off / on" (from Windows' SDK; windows-sys keeps it in a
+/// module this program doesn't otherwise need)
+const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+
 /// The engine's window, for `window_changed` (which Windows calls without one)
 static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
 /// A covering check is already on its way (TIMER_COVER is set)
@@ -85,6 +92,12 @@ struct Engine {
     /// Seconds without video windows although a video is chosen (retries now and then)
     /// Windows' window-change notifications (see `watch_windows`)
     hooks: Vec<HWINEVENTHOOK>,
+    /// The PC is locked (Win+L, or the lock screen after waking)
+    locked: bool,
+    /// Windows turned the screens off (they sleep, the PC doesn't)
+    screens_off: bool,
+    /// Asked Windows to say when the screens turn off and on
+    display_note: HPOWERNOTIFY,
     /// Shut down already (the wallpaper was put back)
     done: bool,
 }
@@ -167,6 +180,9 @@ pub fn run() {
                 icon: load_icon(),
                 ui: None,
                 hooks: Vec::new(),
+                locked: false,
+                screens_off: false,
+                display_note: 0,
                 done: false,
             })
         });
@@ -181,6 +197,11 @@ pub fn run() {
         });
         MAIN_WINDOW.store(hwnd as isize, Ordering::Relaxed);
         with(|e| e.hooks = watch_windows());
+        // Locking/unlocking, and the screens turning off/on (Windows says
+        // at once whether they're on now)
+        WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        let note = RegisterPowerSettingNotification(hwnd as _, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+        with(|e| e.display_note = note);
         SetTimer(hwnd, TIMER_CHECK, 5000, None);
 
         let mut msg: MSG = std::mem::zeroed();
@@ -249,13 +270,36 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 STATE_ALIVE
             })
             .unwrap_or(0),
-            // Going to sleep: remember where the video is, in case it never wakes
+            // Going to sleep: remember where the video is, in case it never wakes.
+            // The screens turning off or on: pause or play.
             WM_POWERBROADCAST => {
                 if wp == 4 {
                     // PBT_APMSUSPEND
                     with(|e| e.save_position());
+                } else if wp == PBT_POWERSETTINGCHANGE as usize && lp != 0 {
+                    let note = &*(lp as *const POWERBROADCAST_SETTING);
+                    let (g, d) = (&note.PowerSetting, &GUID_CONSOLE_DISPLAY_STATE);
+                    if (g.data1, g.data2, g.data3, g.data4) == (d.data1, d.data2, d.data3, d.data4) {
+                        // 0 off, 1 on, 2 dimmed (still on)
+                        let off = note.Data[0] == 0;
+                        with(|e| {
+                            e.screens_off = off;
+                            e.update_covered();
+                        });
+                    }
                 }
                 1
+            }
+            // Locked or unlocked: pause or play
+            WM_WTSSESSION_CHANGE => {
+                if wp == WTS_SESSION_LOCK as usize || wp == WTS_SESSION_UNLOCK as usize {
+                    let locked = wp == WTS_SESSION_LOCK as usize;
+                    with(|e| {
+                        e.locked = locked;
+                        e.update_covered();
+                    });
+                }
+                0
             }
             MSG_HOTKEY_OFF => {
                 with(|e| UnregisterHotKey(e.hwnd, HOTKEY_ID));
@@ -295,7 +339,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 impl Engine {
     fn paused_for(&self, covered: bool) -> bool {
-        self.user_paused || (self.settings.pause_when_covered && covered)
+        self.user_paused || self.locked || self.screens_off || (self.settings.pause_when_covered && covered)
     }
 
     /// Close every video window
@@ -627,6 +671,10 @@ impl Engine {
             UnregisterHotKey(self.hwnd, HOTKEY_ID);
             for h in self.hooks.drain(..) {
                 UnhookWinEvent(h);
+            }
+            WTSUnRegisterSessionNotification(self.hwnd);
+            if self.display_note != 0 {
+                UnregisterPowerSettingNotification(self.display_note);
             }
         }
         if let Some(mut child) = self.ui.take() {

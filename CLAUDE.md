@@ -66,6 +66,10 @@ https://github.com/kbc8090/rust-mediaplayer (same build setup and habits).
   monitors and the unfocused one kept playing (20% GPU). Skipped: minimized,
   cloaked (DWM), click-through (WS_EX_TRANSPARENT), see-through layered and
   tool windows, the shell's own windows, ours.
+- **Pause when locked or the screens are off** (Kyle's ask, Dec 2026):
+  WM_WTSSESSION_CHANGE (lock/unlock, WTSRegisterSessionNotification) and
+  GUID_CONSOLE_DISPLAY_STATE (RegisterPowerSettingNotification: 0 off, 1 on,
+  2 dimmed = on). `paused_for` combines these with his own pause and covering.
 - **The Windows wallpaper** (`wallpaper.rs`) is never replaced: the video
   covers it. At start its path is saved (and the picture copied to
   `%APPDATA%\rust-wallpaper-engine\saved-wallpaper.*`); on quit it's set
