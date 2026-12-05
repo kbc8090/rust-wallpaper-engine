@@ -538,8 +538,8 @@ impl eframe::App for SettingsApp {
         let note = ui.painter().layout("Closing this window keeps the video playing.".to_owned(), font(11.5, Weight::Regular), FAINT, LEFT_W);
         let nh = note.size().y;
         ui.painter().galley(pos2(left, y + (34.0 - nh) / 2.0), note, FAINT);
-        let quit = Rect::from_min_max(pos2(left + w - 200.0, y), pos2(left + w, y + 34.0));
-        if self.state != 0 && quiet_button(ui, quit, "quit", "Quit & restore wallpaper") {
+        let quit = Rect::from_min_max(pos2(left + w - 230.0, y - 2.0), pos2(left + w, y + 36.0));
+        if self.state != 0 && quit_button(ui, quit, "quit", "Quit & restore wallpaper") {
             ask_engine(MSG_QUIT, 0);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -814,14 +814,14 @@ fn button(ui: &egui::Ui, rect: Rect, id: &str, text: &str, icon: Icon, primary: 
     resp.clicked()
 }
 
-/// A plain text button (the footer's Quit)
-fn quiet_button(ui: &egui::Ui, rect: Rect, id: &str, text: &str) -> bool {
+/// The footer's Quit: a grey button like Pause, its text turning red on hover
+fn quit_button(ui: &egui::Ui, rect: Rect, id: &str, text: &str) -> bool {
     let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, 8.0, Color32::from_rgb(58, 34, 36));
-    }
-    let c = if resp.hovered() { RED } else { DIM };
-    ui.painter().text(rect.center() + vec2(0.0, 1.0), Align2::CENTER_CENTER, text, font(12.5, Weight::Medium), c);
+    let p = ui.painter();
+    p.rect_filled(rect, 10.0, if resp.hovered() { CARD_HOVER } else { CARD });
+    p.rect_stroke(rect, 10.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+    let c = if resp.hovered() { RED } else { TEXT };
+    p.text(rect.center() + vec2(0.0, 1.0), Align2::CENTER_CENTER, text, font(13.0, Weight::SemiBold), c);
     resp.clicked()
 }
 
