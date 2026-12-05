@@ -51,9 +51,14 @@ https://github.com/kbc8090/rust-mediaplayer (same build setup and habits).
   (`aid=no`, `ao=null`), `loop-file=inf`, `stop-screensaver=no`. Scaling:
   Fill = panscan 1, Fit = panscan 0, Stretch = keepaspect no, Center =
   video-unscaled downscale-big.
-- **Pause when covered:** every second, every top-level window is checked
-  (`covered_screens`): a screen with a maximized or full-screen window on it
-  pauses. Not only the foreground one: Kyle had full-screen browsers on both
+- **Pause when covered:** Windows tells the engine when a window comes to
+  the front, is minimized/restored, shown/hidden, moved/resized or cloaked
+  (SetWinEventHook, `watch_windows`, a few narrow event ranges, out of
+  context). 150 ms after the first of a burst, every top-level window is
+  checked (`covered_screens`): a screen with a maximized or full-screen
+  window on it pauses. A 5-second timer checks again as a safety net (and
+  that Explorer and the video are fine). Kyle asked for this over the old
+  once-a-second check (Dec 2026). Not only the foreground one: Kyle had full-screen browsers on both
   monitors and the unfocused one kept playing (20% GPU). Skipped: minimized,
   cloaked (DWM), click-through (WS_EX_TRANSPARENT), see-through layered and
   tool windows, the shell's own windows, ours.

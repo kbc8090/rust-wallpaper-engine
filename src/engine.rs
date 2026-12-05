@@ -11,7 +11,7 @@ use crate::win::*;
 use crate::{autostart, wallpaper};
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -20,6 +20,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT};
 use windows_sys::Win32::UI::Shell::{
@@ -29,8 +30,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// Tray icon clicks arrive as this message
 const MSG_TRAY: u32 = WM_APP + 1;
-/// Every second: what covers the desktop, did the video play
+/// Every 5 seconds, a safety net: Explorer still there, the video playing,
+/// and what covers the screens (in case Windows didn't announce a change)
 const TIMER_CHECK: usize = 1;
+/// A moment after Windows announced a window change: what covers the screens now
+const TIMER_COVER: usize = 3;
 /// Rebuild the video windows a moment after the screens changed (they often
 /// change several times in a row)
 const TIMER_REBUILD: usize = 2;
@@ -48,6 +52,11 @@ const ID_SCALE: usize = 10;
 /// The "TaskbarCreated" message: Explorer restarted, so the tray icon and the
 /// wallpaper windows (which were inside Explorer's desktop) are gone
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+/// The engine's window, for `window_changed` (which Windows calls without one)
+static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// A covering check is already on its way (TIMER_COVER is set)
+static COVER_PENDING: AtomicBool = AtomicBool::new(false);
 
 struct Screen {
     /// The screen, in desktop pixels
@@ -74,7 +83,8 @@ struct Engine {
     /// The settings window's process, while it's open
     ui: Option<std::process::Child>,
     /// Seconds without video windows although a video is chosen (retries now and then)
-    idle_ticks: u32,
+    /// Windows' window-change notifications (see `watch_windows`)
+    hooks: Vec<HWINEVENTHOOK>,
     /// Shut down already (the wallpaper was put back)
     done: bool,
 }
@@ -156,7 +166,7 @@ pub fn run() {
                 hotkey_ok: true,
                 icon: load_icon(),
                 ui: None,
-                idle_ticks: 0,
+                hooks: Vec::new(),
                 done: false,
             })
         });
@@ -169,7 +179,9 @@ pub fn run() {
                 e.open_ui();
             }
         });
-        SetTimer(hwnd, TIMER_CHECK, 1000, None);
+        MAIN_WINDOW.store(hwnd as isize, Ordering::Relaxed);
+        with(|e| e.hooks = watch_windows());
+        SetTimer(hwnd, TIMER_CHECK, 5000, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -201,6 +213,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 if wp == TIMER_REBUILD {
                     KillTimer(hwnd, TIMER_REBUILD);
                     with(|e| e.rebuild());
+                } else if wp == TIMER_COVER {
+                    KillTimer(hwnd, TIMER_COVER);
+                    COVER_PENDING.store(false, Ordering::Relaxed);
+                    with(|e| e.update_covered());
                 } else if wp == TIMER_CHECK {
                     with(|e| e.tick());
                 }
@@ -220,7 +236,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 e.state()
             })
             .unwrap_or(0),
-            MSG_STATE => with(|e| e.state()).unwrap_or(0),
+            MSG_STATE => with(|e| {
+                e.check_players();
+                e.state()
+            })
+            .unwrap_or(0),
             MSG_POSITION => with(|e| e.position().map_or(-1, |t| (t * 1000.0) as isize)).unwrap_or(-1),
             MSG_DURATION => with(|e| e.duration().map_or(-1, |d| (d * 1000.0) as isize)).unwrap_or(-1),
             MSG_SEEK => with(|e| {
@@ -330,7 +350,6 @@ impl Engine {
         // Still the same video: it carries on from where it is
         let now = if self.playing == self.settings.video { self.position() } else { None };
         self.clear();
-        self.idle_ticks = 0;
         if self.settings.video.is_empty() {
             if had_video {
                 wallpaper::restore();
@@ -371,25 +390,37 @@ impl Engine {
             let player = Player::new(window, &self.settings.video, self.settings.scale, paused, span);
             self.screens.push(Screen { rect, window, player, covered: false });
         }
+        self.update_covered();
         self.update_tip();
     }
 
-    /// Every second
+    /// Every 5 seconds (a safety net: changes to windows are announced by
+    /// Windows, see `watch_windows`)
     fn tick(&mut self) {
-        // Explorer restarted (or the desktop was rebuilt) without telling us
-        if !self.screens.is_empty() && unsafe { IsWindow(self.host) } == 0 {
+        // Explorer restarted (or the desktop was rebuilt) without telling us,
+        // or a video is chosen but nothing shows yet (Explorer wasn't ready): try again
+        if !self.screens.is_empty() && unsafe { IsWindow(self.host) } == 0
+            || self.screens.is_empty() && !self.settings.video.is_empty()
+        {
             self.rebuild();
             return;
         }
-        // A video is chosen but nothing shows (Explorer wasn't ready, ...): try again
-        if self.screens.is_empty() && !self.settings.video.is_empty() {
-            self.idle_ticks += 1;
-            if self.idle_ticks.is_multiple_of(5) {
-                self.rebuild();
+        self.check_players();
+        self.update_covered();
+    }
+
+    /// What mpv has to say: did the video fail, who decodes it
+    fn check_players(&mut self) {
+        for s in &mut self.screens {
+            if let Some(p) = &mut s.player {
+                p.check();
             }
-            return;
         }
-        let covered = covered_screens();
+    }
+
+    /// Pause the screens a window covers, play the others
+    fn update_covered(&mut self) {
+        let covered = if self.settings.pause_when_covered && !self.screens.is_empty() { covered_screens() } else { Vec::new() };
         let mut changed = false;
         for i in 0..self.screens.len() {
             let c = covered.iter().any(|&r| same_rect(r, self.screens[i].rect));
@@ -398,7 +429,6 @@ impl Engine {
             let paused = self.paused_for(c);
             if let Some(p) = &mut self.screens[i].player {
                 p.set_pause(paused);
-                p.check();
             }
         }
         if changed {
@@ -465,7 +495,7 @@ impl Engine {
                 }
             }
         }
-        self.apply_pause();
+        self.update_covered();
         self.update_tip();
     }
 
@@ -572,6 +602,9 @@ impl Engine {
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &d);
             UnregisterHotKey(self.hwnd, HOTKEY_ID);
+            for h in self.hooks.drain(..) {
+                UnhookWinEvent(h);
+            }
         }
         if let Some(mut child) = self.ui.take() {
             let _ = child.kill();
@@ -640,6 +673,46 @@ fn show_menu(hwnd: HWND) {
                 with(|e| e.reload());
             }
             _ => {}
+        }
+    }
+}
+
+/// Ask Windows to tell us when a window comes to the front, is minimized or
+/// restored, appears, disappears, moves or resizes (maximizing included), or is
+/// cloaked. Each is a few narrow ranges: the in-between events (text changes,
+/// focus inside a window, ...) are far more frequent and say nothing here.
+fn watch_windows() -> Vec<HWINEVENTHOOK> {
+    let ranges = [
+        (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+        (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+        (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+        (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+        (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+    ];
+    ranges
+        .iter()
+        .filter_map(|&(from, to)| {
+            // (OUTOFCONTEXT: delivered through this program's own message loop)
+            let h = unsafe { SetWinEventHook(from, to, null_mut(), Some(window_changed), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) };
+            (!h.is_null()).then_some(h)
+        })
+        .collect()
+}
+
+/// Windows says a window changed. Only whole top-level windows count (not
+/// the caret, cursor, or controls inside a window). The check runs 150 ms
+/// after the first of a burst: dragging a window sends many, one check covers
+/// them, and while it drags it's checked at most every 150 ms.
+unsafe extern "system" fn window_changed(_: HWINEVENTHOOK, _event: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
+    if object != OBJID_WINDOW || child != CHILDID_SELF as i32 || hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        if GetAncestor(hwnd, GA_ROOT) != hwnd {
+            return;
+        }
+        if !COVER_PENDING.swap(true, Ordering::Relaxed) {
+            SetTimer(MAIN_WINDOW.load(Ordering::Relaxed) as HWND, TIMER_COVER, 150, None);
         }
     }
 }
