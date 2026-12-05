@@ -1,0 +1,650 @@
+//! The engine: the part that keeps running in the background. It has no
+//! visible window, only the tray icon. It plays the video behind the desktop
+//! icons (one mpv per screen), answers the play/pause shortcut, pauses while
+//! a window covers the desktop, and opens the settings window (a separate,
+//! short-lived process, see ui.rs) when the tray icon is clicked.
+
+use crate::desktop;
+use crate::player::Player;
+use crate::settings::{Scale, Settings};
+use crate::win::*;
+use crate::{autostart, wallpaper};
+use std::cell::RefCell;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU32, Ordering};
+use windows_sys::core::BOOL;
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, GetStockObject, MonitorFromWindow, BLACK_BRUSH, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONULL,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT};
+use windows_sys::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+/// Tray icon clicks arrive as this message
+const MSG_TRAY: u32 = WM_APP + 1;
+/// Every second: what covers the desktop, did the video play
+const TIMER_CHECK: usize = 1;
+/// Rebuild the video windows a moment after the screens changed (they often
+/// change several times in a row)
+const TIMER_REBUILD: usize = 2;
+const HOTKEY_ID: i32 = 1;
+const VIDEO_CLASS: &str = "RustWallpaperEngine.Video";
+
+// Tray menu
+const ID_OPEN: usize = 1;
+const ID_TOGGLE: usize = 2;
+const ID_COVER: usize = 3;
+const ID_AUTOSTART: usize = 4;
+const ID_QUIT: usize = 5;
+const ID_SCALE: usize = 10;
+
+/// The "TaskbarCreated" message: Explorer restarted, so the tray icon and the
+/// wallpaper windows (which were inside Explorer's desktop) are gone
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+struct Screen {
+    /// The screen, in desktop pixels
+    rect: RECT,
+    /// Our window behind the desktop icons, that mpv draws in
+    window: HWND,
+    player: Option<Player>,
+    /// A full-screen or maximized window is in front of it
+    covered: bool,
+}
+
+struct Engine {
+    hwnd: HWND,
+    /// Explorer's window our video windows sit in
+    host: HWND,
+    screens: Vec<Screen>,
+    settings: Settings,
+    /// Paused with the shortcut or the menu
+    user_paused: bool,
+    hotkey_ok: bool,
+    icon: HICON,
+    /// The settings window's process, while it's open
+    ui: Option<std::process::Child>,
+    /// Seconds without video windows although a video is chosen (retries now and then)
+    idle_ticks: u32,
+    /// Shut down already (the wallpaper was put back)
+    done: bool,
+}
+
+thread_local! {
+    static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
+}
+
+/// Run `f` on the engine. None if it's busy: a window message arrived while
+/// it was in the middle of something (Windows can deliver messages from
+/// inside some calls), or it's gone.
+fn with<R>(f: impl FnOnce(&mut Engine) -> R) -> Option<R> {
+    ENGINE.with(|e| e.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+pub fn run() {
+    unsafe {
+        // Real pixels on every screen, whatever its scaling
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        // Only one engine. Starting the .exe again opens the settings instead.
+        let _mutex = CreateMutexW(null(), 0, wide("Local\\RustWallpaperEngine").as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let other = engine_window();
+            if !other.is_null() {
+                AllowSetForegroundWindow(ASFW_ANY);
+                PostMessageW(other, MSG_SHOW_UI, 0, 0);
+            }
+            return;
+        }
+        if !libmpv_loads(true) {
+            return;
+        }
+
+        // Remember the Windows wallpaper (and keep a copy of it) before anything else
+        wallpaper::save();
+
+        let hinst = GetModuleHandleW(null());
+        let main_class = wide(MAIN_CLASS);
+        let mut wc: WNDCLASSEXW = std::mem::zeroed();
+        wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+        wc.lpfnWndProc = Some(main_proc);
+        wc.hInstance = hinst;
+        wc.lpszClassName = main_class.as_ptr();
+        RegisterClassExW(&wc);
+
+        let video_class = wide(VIDEO_CLASS);
+        let mut vc: WNDCLASSEXW = std::mem::zeroed();
+        vc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+        vc.lpfnWndProc = Some(DefWindowProcW);
+        vc.hInstance = hinst;
+        vc.hbrBackground = GetStockObject(BLACK_BRUSH) as HBRUSH;
+        vc.lpszClassName = video_class.as_ptr();
+        RegisterClassExW(&vc);
+
+        // Hidden, but a real top-level window (not a message-only one): only those
+        // hear about screen changes and Explorer restarting
+        let title = wide(APP_NAME);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW, main_class.as_ptr(), title.as_ptr(), WS_POPUP,
+            0, 0, 0, 0, null_mut(), null_mut(), hinst, null(),
+        );
+        if hwnd.is_null() {
+            error_box("Couldn't start (no window).");
+            return;
+        }
+        TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
+
+        let settings = Settings::load();
+        let no_video = settings.video.is_empty();
+        ENGINE.with(|e| {
+            *e.borrow_mut() = Some(Engine {
+                hwnd,
+                host: null_mut(),
+                screens: Vec::new(),
+                settings,
+                user_paused: false,
+                hotkey_ok: true,
+                icon: load_icon(),
+                ui: None,
+                idle_ticks: 0,
+                done: false,
+            })
+        });
+        with(|e| {
+            e.add_tray();
+            e.register_hotkey();
+            e.rebuild();
+            // First time: straight to choosing a video
+            if no_video {
+                e.open_ui();
+            }
+        });
+        SetTimer(hwnd, TIMER_CHECK, 1000, None);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        with(|e| e.shutdown());
+    }
+}
+
+unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            MSG_TRAY => {
+                match lp as u32 & 0xFFFF {
+                    WM_LBUTTONUP => {
+                        with(|e| e.open_ui());
+                    }
+                    WM_RBUTTONUP => show_menu(hwnd),
+                    _ => {}
+                }
+                0
+            }
+            WM_HOTKEY => {
+                with(|e| e.toggle());
+                0
+            }
+            WM_TIMER => {
+                if wp == TIMER_REBUILD {
+                    KillTimer(hwnd, TIMER_REBUILD);
+                    with(|e| e.rebuild());
+                } else if wp == TIMER_CHECK {
+                    with(|e| e.tick());
+                }
+                0
+            }
+            WM_DISPLAYCHANGE => {
+                SetTimer(hwnd, TIMER_REBUILD, 1500, None);
+                0
+            }
+            MSG_RELOAD => with(|e| {
+                e.reload();
+                e.state()
+            })
+            .unwrap_or(0),
+            MSG_TOGGLE => with(|e| {
+                e.toggle();
+                e.state()
+            })
+            .unwrap_or(0),
+            MSG_STATE => with(|e| e.state()).unwrap_or(0),
+            MSG_HOTKEY_OFF => {
+                with(|e| UnregisterHotKey(e.hwnd, HOTKEY_ID));
+                STATE_ALIVE
+            }
+            MSG_SHOW_UI => {
+                with(|e| e.open_ui());
+                0
+            }
+            MSG_QUIT => {
+                DestroyWindow(hwnd);
+                0
+            }
+            // Windows is shutting down or signing out: put the wallpaper back now
+            WM_QUERYENDSESSION => 1,
+            WM_ENDSESSION => {
+                if wp != 0 {
+                    with(|e| e.shutdown());
+                }
+                0
+            }
+            WM_DESTROY => {
+                // (while the window still exists: the tray icon is removed by it)
+                with(|e| e.shutdown());
+                PostQuitMessage(0);
+                0
+            }
+            m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+                with(|e| e.add_tray());
+                SetTimer(hwnd, TIMER_REBUILD, 1500, None);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+impl Engine {
+    fn paused_for(&self, covered: bool) -> bool {
+        self.user_paused || (self.settings.pause_when_covered && covered)
+    }
+
+    /// Close every video window
+    fn clear(&mut self) {
+        for s in self.screens.drain(..) {
+            // mpv first: it closes its own drawing window inside ours
+            drop(s.player);
+            unsafe { DestroyWindow(s.window) };
+        }
+    }
+
+    /// (Re)make the video windows: one per screen, behind the desktop icons
+    fn rebuild(&mut self) {
+        let had_video = !self.screens.is_empty();
+        self.clear();
+        self.idle_ticks = 0;
+        if self.settings.video.is_empty() {
+            if had_video {
+                wallpaper::restore();
+            }
+            return;
+        }
+        let host = desktop::find_host();
+        if host.is_null() {
+            return;
+        }
+        self.host = host;
+        let class = wide(VIDEO_CLASS);
+        let paused = self.paused_for(false);
+        for rect in desktop::monitors() {
+            let r = desktop::to_host(host, rect);
+            let window = unsafe {
+                CreateWindowExW(
+                    // (NOPARENTNOTIFY: Explorer isn't asked anything when it's made)
+                    WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY,
+                    class.as_ptr(),
+                    null(),
+                    WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_DISABLED,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    host,
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                )
+            };
+            if window.is_null() {
+                continue;
+            }
+            let player = Player::new(window, &self.settings.video, self.settings.scale, paused);
+            self.screens.push(Screen { rect, window, player, covered: false });
+        }
+        self.update_tip();
+    }
+
+    /// Every second
+    fn tick(&mut self) {
+        // Explorer restarted (or the desktop was rebuilt) without telling us
+        if !self.screens.is_empty() && unsafe { IsWindow(self.host) } == 0 {
+            self.rebuild();
+            return;
+        }
+        // A video is chosen but nothing shows (Explorer wasn't ready, ...): try again
+        if self.screens.is_empty() && !self.settings.video.is_empty() {
+            self.idle_ticks += 1;
+            if self.idle_ticks.is_multiple_of(5) {
+                self.rebuild();
+            }
+            return;
+        }
+        let covered = covered_screen();
+        let mut changed = false;
+        for i in 0..self.screens.len() {
+            let c = covered.is_some_and(|r| same_rect(r, self.screens[i].rect));
+            changed |= c != self.screens[i].covered;
+            self.screens[i].covered = c;
+            let paused = self.paused_for(c);
+            if let Some(p) = &mut self.screens[i].player {
+                p.set_pause(paused);
+                p.check();
+            }
+        }
+        if changed {
+            self.update_tip();
+        }
+    }
+
+    fn toggle(&mut self) {
+        if self.settings.video.is_empty() {
+            return;
+        }
+        self.user_paused = !self.user_paused;
+        self.apply_pause();
+        self.update_tip();
+    }
+
+    fn apply_pause(&mut self) {
+        for i in 0..self.screens.len() {
+            let paused = self.paused_for(self.screens[i].covered);
+            if let Some(p) = &mut self.screens[i].player {
+                p.set_pause(paused);
+            }
+        }
+    }
+
+    /// The settings file changed (the settings window or the tray menu)
+    fn reload(&mut self) {
+        let new = Settings::load();
+        let old = std::mem::replace(&mut self.settings, new);
+        self.register_hotkey();
+        if old.video != self.settings.video {
+            // A new video plays (even if the old one was paused)
+            self.user_paused = false;
+            if self.screens.is_empty() || self.settings.video.is_empty() {
+                self.rebuild();
+            } else {
+                for s in &mut self.screens {
+                    if let Some(p) = &mut s.player {
+                        p.failed = false;
+                        p.load(&self.settings.video);
+                    }
+                }
+            }
+        }
+        if old.scale != self.settings.scale {
+            for s in &self.screens {
+                if let Some(p) = &s.player {
+                    p.set_scale(self.settings.scale);
+                }
+            }
+        }
+        self.apply_pause();
+        self.update_tip();
+    }
+
+    fn register_hotkey(&mut self) {
+        unsafe {
+            UnregisterHotKey(self.hwnd, HOTKEY_ID);
+            self.hotkey_ok = match self.settings.hotkey {
+                Some(h) => RegisterHotKey(self.hwnd, HOTKEY_ID, h.mods | MOD_NOREPEAT, h.vk) != 0,
+                None => true,
+            };
+        }
+    }
+
+    fn state(&self) -> isize {
+        let mut s = STATE_ALIVE;
+        if self.user_paused {
+            s |= STATE_PAUSED;
+        }
+        if !self.hotkey_ok {
+            s |= STATE_HOTKEY_TAKEN;
+        }
+        if self.screens.iter().any(|s| s.player.as_ref().is_some_and(|p| p.failed)) {
+            s |= STATE_VIDEO_FAILED;
+        }
+        if self.settings.pause_when_covered && self.screens.iter().any(|s| s.covered) {
+            s |= STATE_COVERED;
+        }
+        s
+    }
+
+    // ── Tray icon ────────────────────────────────────────────────────────────
+
+    fn tray_data(&self) -> NOTIFYICONDATAW {
+        let mut d: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        d.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        d.hWnd = self.hwnd;
+        d.uID = 1;
+        d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        d.uCallbackMessage = MSG_TRAY;
+        d.hIcon = self.icon;
+        let tip = if self.settings.video.is_empty() {
+            format!("{APP_NAME}: no video chosen")
+        } else {
+            let name = std::path::Path::new(&self.settings.video)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let what = if self.user_paused {
+                "Paused"
+            } else if self.screens.iter().any(|s| s.covered) && self.settings.pause_when_covered {
+                "Resting while a window covers the desktop"
+            } else {
+                "Playing"
+            };
+            format!("{APP_NAME}\n{what}: {name}")
+        };
+        let tip: Vec<u16> = tip.encode_utf16().take(d.szTip.len() - 1).collect();
+        d.szTip[..tip.len()].copy_from_slice(&tip);
+        d
+    }
+
+    fn add_tray(&self) {
+        let d = self.tray_data();
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &d);
+            Shell_NotifyIconW(NIM_ADD, &d);
+        }
+    }
+
+    fn update_tip(&self) {
+        let d = self.tray_data();
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
+    }
+
+    // ── Settings window ──────────────────────────────────────────────────────
+
+    fn open_ui(&mut self) {
+        if let Some(child) = &mut self.ui {
+            if matches!(child.try_wait(), Ok(None)) {
+                bring_to_front(child.id());
+                return;
+            }
+        }
+        let Ok(exe) = std::env::current_exe() else { return };
+        if let Ok(child) = std::process::Command::new(exe).arg("--ui").spawn() {
+            unsafe { AllowSetForegroundWindow(child.id()) };
+            self.ui = Some(child);
+        }
+    }
+
+    /// Stop everything and put the Windows wallpaper back
+    fn shutdown(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        let had_video = !self.screens.is_empty();
+        self.clear();
+        let d = self.tray_data();
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &d);
+            UnregisterHotKey(self.hwnd, HOTKEY_ID);
+        }
+        if let Some(mut child) = self.ui.take() {
+            let _ = child.kill();
+        }
+        if had_video {
+            wallpaper::restore();
+        }
+    }
+}
+
+/// The tray menu. Runs outside `with`: the menu waits for a click, and window
+/// messages that arrive meanwhile need to reach the engine.
+fn show_menu(hwnd: HWND) {
+    let Some((settings, paused)) = with(|e| (e.settings.clone(), e.user_paused)) else { return };
+    unsafe {
+        let menu = CreatePopupMenu();
+        let add = |flags: u32, id: usize, text: &str| {
+            let t = wide(text);
+            AppendMenuW(menu, flags, id, t.as_ptr());
+        };
+        add(MF_STRING, ID_OPEN, "Settings…");
+        SetMenuDefaultItem(menu, ID_OPEN as u32, 0);
+        let mut toggle = if paused { "Play".to_owned() } else { "Pause".to_owned() };
+        if let Some(h) = settings.hotkey {
+            toggle = format!("{toggle}\t{h}");
+        }
+        add(if settings.video.is_empty() { MF_STRING | MF_GRAYED } else { MF_STRING }, ID_TOGGLE, &toggle);
+        add(MF_SEPARATOR, 0, "");
+        for (i, scale) in Scale::ALL.into_iter().enumerate() {
+            add(MF_STRING, ID_SCALE + i, scale.name());
+        }
+        let current = Scale::ALL.iter().position(|&s| s == settings.scale).unwrap_or(0);
+        CheckMenuRadioItem(menu, ID_SCALE as u32, (ID_SCALE + 3) as u32, (ID_SCALE + current) as u32, MF_BYCOMMAND);
+        add(MF_SEPARATOR, 0, "");
+        let check = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+        add(check(settings.pause_when_covered), ID_COVER, "Pause when a window covers the desktop");
+        add(check(autostart::is_on()), ID_AUTOSTART, "Start with Windows");
+        add(MF_SEPARATOR, 0, "");
+        add(MF_STRING, ID_QUIT, "Quit (puts your wallpaper back)");
+
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        // (without this the menu doesn't close when clicking elsewhere)
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, null()) as usize;
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+
+        match cmd {
+            ID_OPEN => {
+                with(|e| e.open_ui());
+            }
+            ID_TOGGLE => {
+                with(|e| e.toggle());
+            }
+            ID_COVER => {
+                Settings::update(|s| s.pause_when_covered = !s.pause_when_covered);
+                with(|e| e.reload());
+            }
+            ID_AUTOSTART => autostart::set(!autostart::is_on()),
+            ID_QUIT => {
+                DestroyWindow(hwnd);
+            }
+            id if (ID_SCALE..ID_SCALE + Scale::ALL.len()).contains(&id) => {
+                Settings::update(|s| s.scale = Scale::ALL[id - ID_SCALE]);
+                with(|e| e.reload());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The screen the foreground window covers (full screen or maximized), if any
+fn covered_screen() -> Option<RECT> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() || IsIconic(fg) != 0 || IsWindowVisible(fg) == 0 {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut pid);
+        if pid == GetCurrentProcessId() {
+            return None;
+        }
+        // The desktop itself and the taskbar don't count
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(fg, class.as_mut_ptr(), class.len() as i32);
+        let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+        if ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"].contains(&class.as_str()) {
+            return None;
+        }
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+        if mon.is_null() {
+            return None;
+        }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(mon, &mut info) == 0 {
+            return None;
+        }
+        let mut w = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        GetWindowRect(fg, &mut w);
+        let m = info.rcMonitor;
+        let full = w.left <= m.left && w.top <= m.top && w.right >= m.right && w.bottom >= m.bottom;
+        (full || IsZoomed(fg) != 0).then_some(m)
+    }
+}
+
+fn same_rect(a: RECT, b: RECT) -> bool {
+    (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
+}
+
+/// The app's icon (from the .exe), tray-sized
+fn load_icon() -> HICON {
+    unsafe {
+        let icon = LoadImageW(
+            GetModuleHandleW(null()),
+            1 as _, // the icon's resource id (see build.rs)
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        );
+        if icon.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { icon as HICON }
+    }
+}
+
+/// Bring a process's window to the front (the settings window, already open)
+fn bring_to_front(pid: u32) {
+    struct Find {
+        pid: u32,
+        found: HWND,
+    }
+    unsafe extern "system" fn each(w: HWND, lp: LPARAM) -> BOOL {
+        unsafe {
+            let f = &mut *(lp as *mut Find);
+            let mut p = 0u32;
+            GetWindowThreadProcessId(w, &mut p);
+            if p == f.pid && IsWindowVisible(w) != 0 {
+                f.found = w;
+                return 0;
+            }
+        }
+        1
+    }
+    let mut f = Find { pid, found: null_mut() };
+    unsafe {
+        EnumWindows(Some(each), &mut f as *mut Find as LPARAM);
+        if !f.found.is_null() {
+            if IsIconic(f.found) != 0 {
+                ShowWindow(f.found, SW_RESTORE);
+            }
+            SetForegroundWindow(f.found);
+        }
+    }
+}

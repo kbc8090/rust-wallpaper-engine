@@ -1,0 +1,194 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    # (to publish the build as the "latest" release, below)
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v6
+
+      - name: Install Rust Environment
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      # Always use the newest full libmpv build. Primary source: the weekly
+      # "mpv-dev-x86_64" builds on SourceForge (mpv-player-windows project).
+      # Fallback: the latest GitHub release of shinchiro/mpv-winbuild-cmake.
+      - name: Download Newest libmpv
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $archive = "$env:RUNNER_TEMP\mpv_dev.7z"
+          $name = $null
+
+          # A real .7z starts with the bytes 37 7A BC AF 27 1C
+          function Test-7z([string]$path) {
+            if (-not (Test-Path $path)) { return $false }
+            $fs = [System.IO.File]::OpenRead($path)
+            try { $buf = New-Object byte[] 6; $null = $fs.Read($buf, 0, 6) } finally { $fs.Dispose() }
+            return (($buf -join ',') -eq '55,122,188,175,39,28')
+          }
+
+          try {
+            $listing = (Invoke-WebRequest -UseBasicParsing -Uri 'https://sourceforge.net/projects/mpv-player-windows/files/libmpv/').Content
+            # Plain x86_64 build only (not -v3, which needs an AVX2 CPU). The date is
+            # in the name, so the newest sorts last.
+            $found = [regex]::Matches($listing, 'mpv-dev-x86_64-\d{8}-git-[0-9a-f]+\.7z') |
+                     ForEach-Object { $_.Value } | Sort-Object -Unique -Descending
+            if ($found) {
+              $candidate = @($found)[0]
+              Write-Host "Newest on SourceForge: $candidate"
+              curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive "https://sourceforge.net/projects/mpv-player-windows/files/libmpv/$candidate/download"
+              if ($LASTEXITCODE -eq 0 -and (Test-7z $archive)) { $name = $candidate }
+              else { Write-Warning "SourceForge download failed or was not a .7z file" }
+            } else {
+              Write-Warning "No mpv-dev-x86_64 build found in the SourceForge listing"
+            }
+          } catch {
+            Write-Warning "SourceForge lookup failed: $_"
+          }
+
+          if (-not $name) {
+            Write-Host "Falling back to the latest GitHub release of shinchiro/mpv-winbuild-cmake"
+            gh release download --repo shinchiro/mpv-winbuild-cmake --pattern 'mpv-dev-x86_64-2*.7z' --output $archive --clobber
+            if ($LASTEXITCODE -ne 0 -or -not (Test-7z $archive)) {
+              Write-Error "Could not download libmpv from SourceForge or GitHub"
+              exit 1
+            }
+            $name = (gh release view --repo shinchiro/mpv-winbuild-cmake --json assets --jq '.assets[].name' |
+                     Where-Object { $_ -like 'mpv-dev-x86_64-2*.7z' } | Select-Object -First 1)
+          }
+
+          Write-Host "Using libmpv build: $name"
+          # Recorded next to the .exe so you can always tell which libmpv a build has
+          Set-Content -Path "$env:RUNNER_TEMP\libmpv-version.txt" -Value $name -Encoding ascii
+
+          & "C:\Program Files\7-Zip\7z.exe" x $archive -o"C:\mpv_dev" -y
+          if ($LASTEXITCODE -ne 0) { Write-Error "Extracting libmpv failed"; exit 1 }
+
+          # The link library, as C:\mpv_dev\mpv.lib. Made from the DLL's own list of
+          # functions with Microsoft's tools: the program loads libmpv on first use
+          # ("delay-loaded", see build.rs) so it can report a missing DLL itself,
+          # and that only works with this kind of library. The archive's own
+          # libmpv.dll.a is the fallback (it links fine, just without that).
+          $dll = Get-ChildItem -Path "C:\mpv_dev" -Recurse -File |
+                 Where-Object { $_.Name -like '*mpv*' -and $_.Extension -eq '.dll' } |
+                 Select-Object -First 1
+          if ($null -eq $dll) { Write-Error "No libmpv DLL inside the downloaded archive"; exit 1 }
+          $made = $false
+          try {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $libExe = & $vswhere -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\lib.exe" | Select-Object -First 1
+            $dumpbin = Join-Path (Split-Path $libExe) "dumpbin.exe"
+            $exports = & $dumpbin /nologo /exports $dll.FullName |
+                       ForEach-Object { if ($_ -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]{8}\s+(\S+)') { $Matches[1] } }
+            if (@($exports).Count -gt 0) {
+              Set-Content -Path "C:\mpv_dev\mpv.def" -Value (@("LIBRARY $($dll.Name)", "EXPORTS") + $exports) -Encoding ascii
+              & $libExe /nologo /def:C:\mpv_dev\mpv.def /machine:x64 /out:C:\mpv_dev\mpv.lib
+              if ($LASTEXITCODE -eq 0) {
+                $made = $true
+                Write-Host "Made mpv.lib for $($dll.Name) ($(@($exports).Count) functions)"
+                # build.rs delay-loads the DLL by this name
+                echo "MPV_DLL_NAME=$($dll.Name)" >> $env:GITHUB_ENV
+              }
+            }
+          } catch {
+            Write-Warning "Making mpv.lib failed: $_"
+          }
+          if (-not $made) {
+            $libFile = Get-ChildItem -Path "C:\mpv_dev" -Filter "*mpv*.dll.a" -Recurse | Select-Object -First 1
+            if ($null -eq $libFile) { Write-Error "Could not find an mpv import library inside the downloaded archive."; exit 1 }
+            Copy-Item $libFile.FullName -Destination "C:\mpv_dev\mpv.lib" -Force
+            Write-Warning "Using the archive's $($libFile.Name) as mpv.lib: a missing $($dll.Name) won't get the program's own message"
+          }
+
+          # Inject paths into the MSVC linker environment
+          echo "LIB=C:\mpv_dev" >> $env:GITHUB_ENV
+          echo "C:\mpv_dev" >> $env:GITHUB_PATH
+
+      - name: Cache Build Cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Run Tests
+        shell: pwsh
+        run: cargo test --release --target x86_64-pc-windows-msvc
+        env:
+          LIB: "C:\\mpv_dev"
+
+      - name: Compile Release Executable
+        shell: pwsh
+        run: cargo build --release --target x86_64-pc-windows-msvc
+        env:
+          LIB: "C:\\mpv_dev"
+
+      - name: Structure Delivery Bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "target\bundle\"
+          Copy-Item "target\x86_64-pc-windows-msvc\release\RustWallpaper.exe" "target\bundle\"
+          Copy-Item "$env:RUNNER_TEMP\libmpv-version.txt" "target\bundle\"
+
+          # The libmpv runtime DLL goes next to the .exe
+          $dllFile = Get-ChildItem -Path "C:\mpv_dev" -Recurse -File |
+                     Where-Object { $_.Name -like '*mpv*' -and $_.Extension -eq '.dll' } |
+                     Select-Object -First 1
+          if ($dllFile) {
+              Copy-Item $dllFile.FullName -Destination "target\bundle\" -Force
+              Write-Host "Bundled dynamic runtime library: $($dllFile.Name)"
+          } else {
+              Write-Error "Could not find the mpv runtime library (.dll) to package."
+              exit 1
+          }
+          Get-ChildItem "target\bundle" | ForEach-Object { Write-Host ("{0}: {1:N1} MB" -f $_.Name, ($_.Length / 1MB)) }
+
+      - name: Upload Package
+        uses: actions/upload-artifact@v6
+        with:
+          name: RustWallpaper-windows
+          path: target/bundle/*
+          retention-days: 15
+
+      # The same package as a release, always at one link:
+      # https://github.com/kbc8090/rust-wallpaper-engine/releases/download/latest/RustWallpaper-windows.zip
+      # (updated by each build of main). One release kept and updated in place, as
+      # in Rust Media Player: deleting and re-creating it left it missing from the
+      # Releases page and the link briefly broken.
+      - name: Publish as the Latest Release
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Only the newest code on main is published: a build that started late
+          # mustn't replace a newer one that finished first
+          tip=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ -n "$tip" ] && [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "main is now at $tip, newer than this build ($GITHUB_SHA): not publishing"
+            exit 0
+          fi
+          (cd target/bundle && 7z a -tzip ../../RustWallpaper-windows.zip . > /dev/null)
+          notes="Built from $(git log -1 --format='%h: %s' "$GITHUB_SHA") on $(date -u '+%Y-%m-%d %H:%M UTC')."
+          git tag -f latest "$GITHUB_SHA"
+          git push -f origin refs/tags/latest
+          if gh release view latest > /dev/null 2>&1; then
+            gh release upload latest RustWallpaper-windows.zip --clobber
+            gh release edit latest --title "Latest build" --notes "$notes" --latest
+          else
+            gh release create latest RustWallpaper-windows.zip --title "Latest build" --target "$GITHUB_SHA" --notes "$notes" --latest
+          fi
