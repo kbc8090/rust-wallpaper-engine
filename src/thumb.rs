@@ -17,14 +17,23 @@ pub struct Thumb {
     pub duration: f64,
 }
 
-pub fn make(video: &str) -> Option<Thumb> {
+/// `at`: the moment to show (seconds); None: a little way in
+pub fn make(video: &str, at: Option<f64>) -> Option<Thumb> {
     if !crate::win::libmpv_loads(false) {
         return None;
     }
-    let dir = std::env::temp_dir().join(format!("rust-wallpaper-thumb-{}", std::process::id()));
+    // (its own folder each time: two previews can be in the making at once)
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("rust-wallpaper-thumb-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).ok()?;
-    let result = grab(video, &dir.to_string_lossy());
+    let start = match at {
+        Some(t) if t > 0.0 => format!("{t:.3}"),
+        // A little way in: many videos start on a black frame
+        _ => "10%".to_owned(),
+    };
+    let result = grab(video, &dir.to_string_lossy(), &start);
     let png = std::fs::read_dir(&dir)
         .ok()
         .and_then(|d| d.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "png")))
@@ -41,7 +50,7 @@ pub fn make(video: &str) -> Option<Thumb> {
 }
 
 /// Plays one frame into `outdir`; returns the video's size and length
-fn grab(video: &str, outdir: &str) -> Option<([u32; 2], f64)> {
+fn grab(video: &str, outdir: &str, start: &str) -> Option<([u32; 2], f64)> {
     let mpv = Mpv::with_initializer(|init| {
         for (k, v) in [
             ("vo", "image"),
@@ -49,13 +58,12 @@ fn grab(video: &str, outdir: &str) -> Option<([u32; 2], f64)> {
             ("vo-image-png-compression", "0"),
             ("vo-image-outdir", outdir),
             ("frames", "1"),
-            // A little way in: many videos start on a black frame
-            ("start", "10%"),
+            ("start", start),
             ("aid", "no"),
             ("sid", "no"),
             ("ao", "null"),
             ("hwdec", "no"),
-            ("hr-seek", "no"),
+            ("hr-seek", "yes"),
             ("vf", "scale=w=640:h=-2"),
             ("load-scripts", "no"),
             ("ytdl", "no"),

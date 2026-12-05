@@ -5,7 +5,7 @@
 //! short-lived process, see ui.rs) when the tray icon is clicked.
 
 use crate::desktop;
-use crate::player::Player;
+use crate::player::{Player, Span};
 use crate::settings::{Scale, Settings};
 use crate::win::*;
 use crate::{autostart, wallpaper};
@@ -64,6 +64,8 @@ struct Engine {
     host: HWND,
     screens: Vec<Screen>,
     settings: Settings,
+    /// The video the players have open
+    playing: String,
     /// Paused with the shortcut or the menu
     user_paused: bool,
     hotkey_ok: bool,
@@ -148,6 +150,7 @@ pub fn run() {
                 host: null_mut(),
                 screens: Vec::new(),
                 settings,
+                playing: String::new(),
                 user_paused: false,
                 hotkey_ok: true,
                 icon: load_icon(),
@@ -217,6 +220,21 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             })
             .unwrap_or(0),
             MSG_STATE => with(|e| e.state()).unwrap_or(0),
+            MSG_POSITION => with(|e| e.position().map_or(-1, |t| (t * 1000.0) as isize)).unwrap_or(-1),
+            MSG_DURATION => with(|e| e.duration().map_or(-1, |d| (d * 1000.0) as isize)).unwrap_or(-1),
+            MSG_SEEK => with(|e| {
+                e.seek(wp as f64 / 1000.0, lp != 0);
+                STATE_ALIVE
+            })
+            .unwrap_or(0),
+            // Going to sleep: remember where the video is, in case it never wakes
+            WM_POWERBROADCAST => {
+                if wp == 4 {
+                    // PBT_APMSUSPEND
+                    with(|e| e.save_position());
+                }
+                1
+            }
             MSG_HOTKEY_OFF => {
                 with(|e| UnregisterHotKey(e.hwnd, HOTKEY_ID));
                 STATE_ALIVE
@@ -267,9 +285,49 @@ impl Engine {
         }
     }
 
+    /// Where the first screen's video is now (seconds)
+    fn position(&self) -> Option<f64> {
+        self.screens.iter().find_map(|s| s.player.as_ref()?.position())
+    }
+
+    fn duration(&self) -> Option<f64> {
+        self.screens.iter().find_map(|s| s.player.as_ref()?.duration())
+    }
+
+    fn seek(&mut self, secs: f64, exact: bool) {
+        // Kept inside the looped part (mpv only loops when it passes the end)
+        let (a, b) = self.settings.loop_range(self.duration().unwrap_or(f64::MAX));
+        let t = secs.clamp(a, (b - 0.05).max(a));
+        for s in &self.screens {
+            if let Some(p) = &s.player {
+                p.seek(t, exact);
+            }
+        }
+    }
+
+    /// Where to start: `now` (the screens are being remade while it plays), the
+    /// position it had when it last stopped ("continue where it left off"), or
+    /// the start of the looped part
+    fn span(&self, now: Option<f64>) -> Span {
+        let s = &self.settings;
+        let saved = (s.resume && s.position > 0.0).then_some(s.position);
+        let want = now.or(saved).unwrap_or(s.loop_start);
+        let outside = want < s.loop_start || (s.loop_end > 0.0 && want >= s.loop_end - 0.1);
+        Span { start: if outside { s.loop_start } else { want }, loop_start: s.loop_start, loop_end: s.loop_end }
+    }
+
+    /// Remember where the video is, for "continue where it left off"
+    fn save_position(&self) {
+        if let (true, Some(t)) = (self.settings.resume, self.position()) {
+            Settings::update(|s| s.position = t);
+        }
+    }
+
     /// (Re)make the video windows: one per screen, behind the desktop icons
     fn rebuild(&mut self) {
         let had_video = !self.screens.is_empty();
+        // Still the same video: it carries on from where it is
+        let now = if self.playing == self.settings.video { self.position() } else { None };
         self.clear();
         self.idle_ticks = 0;
         if self.settings.video.is_empty() {
@@ -285,6 +343,8 @@ impl Engine {
         self.host = host;
         let class = wide(VIDEO_CLASS);
         let paused = self.paused_for(false);
+        let span = self.span(now);
+        self.playing = self.settings.video.clone();
         for rect in desktop::monitors() {
             let r = desktop::to_host(host, rect);
             let window = unsafe {
@@ -307,7 +367,7 @@ impl Engine {
             if window.is_null() {
                 continue;
             }
-            let player = Player::new(window, &self.settings.video, self.settings.scale, paused);
+            let player = Player::new(window, &self.settings.video, self.settings.scale, paused, span);
             self.screens.push(Screen { rect, window, player, covered: false });
         }
         self.update_tip();
@@ -374,11 +434,26 @@ impl Engine {
             if self.screens.is_empty() || self.settings.video.is_empty() {
                 self.rebuild();
             } else {
+                let span = self.span(None);
+                self.playing = self.settings.video.clone();
                 for s in &mut self.screens {
                     if let Some(p) = &mut s.player {
                         p.failed = false;
-                        p.load(&self.settings.video);
+                        p.load(&self.settings.video, span);
                     }
+                }
+            }
+        } else if (old.loop_start, old.loop_end) != (self.settings.loop_start, self.settings.loop_end) {
+            for s in &self.screens {
+                if let Some(p) = &s.player {
+                    p.set_loop(self.settings.loop_start, self.settings.loop_end);
+                }
+            }
+            // Outside the new looped part: jump into it
+            if let Some(t) = self.position() {
+                let (a, b) = self.settings.loop_range(f64::MAX);
+                if t < a || t >= b {
+                    self.seek(a, true);
                 }
             }
         }
@@ -416,6 +491,9 @@ impl Engine {
         }
         if self.settings.pause_when_covered && self.screens.iter().any(|s| s.covered) {
             s |= STATE_COVERED;
+        }
+        if self.screens.iter().any(|s| s.player.as_ref().is_some_and(|p| p.hw)) {
+            s |= STATE_GPU_DECODING;
         }
         s
     }
@@ -486,6 +564,7 @@ impl Engine {
             return;
         }
         self.done = true;
+        self.save_position();
         let had_video = !self.screens.is_empty();
         self.clear();
         let d = self.tray_data();

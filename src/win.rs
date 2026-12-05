@@ -25,6 +25,13 @@ pub const MSG_HOTKEY_OFF: u32 = WM_APP + 13;
 pub const MSG_SHOW_UI: u32 = WM_APP + 14;
 /// Stop and put the Windows wallpaper back
 pub const MSG_QUIT: u32 = WM_APP + 15;
+/// Where the video is now, in milliseconds (-1: unknown)
+pub const MSG_POSITION: u32 = WM_APP + 16;
+/// The video's length, in milliseconds (-1: unknown)
+pub const MSG_DURATION: u32 = WM_APP + 17;
+/// Jump to `wparam` milliseconds; `lparam` 1: to that very frame, 0: the
+/// nearest keyframe (quick, while dragging)
+pub const MSG_SEEK: u32 = WM_APP + 18;
 
 /// The engine answered (0 means it didn't)
 pub const STATE_ALIVE: isize = 1;
@@ -35,6 +42,8 @@ pub const STATE_HOTKEY_TAKEN: isize = 4;
 pub const STATE_VIDEO_FAILED: isize = 8;
 /// Paused by itself, because a window covers the desktop
 pub const STATE_COVERED: isize = 16;
+/// The graphics card decodes the video (not the processor)
+pub const STATE_GPU_DECODING: isize = 32;
 
 /// UTF-16 with the closing 0, for Windows
 pub fn wide(s: &str) -> Vec<u16> {
@@ -61,12 +70,17 @@ pub fn engine_window() -> HWND {
 /// Send the engine a message and wait (up to 2 s) for its answer. 0 if the
 /// engine isn't running or didn't answer.
 pub fn ask_engine(msg: u32, wparam: WPARAM) -> isize {
+    ask_engine_with(msg, wparam, 0)
+}
+
+/// `ask_engine` with an `lparam` too
+pub fn ask_engine_with(msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     let hwnd = engine_window();
     if hwnd.is_null() {
         return 0;
     }
     let mut result: usize = 0;
-    let ok = unsafe { SendMessageTimeoutW(hwnd, msg, wparam, 0 as LPARAM, SMTO_ABORTIFHUNG, 2000, &mut result) };
+    let ok = unsafe { SendMessageTimeoutW(hwnd, msg, wparam, lparam, SMTO_ABORTIFHUNG, 2000, &mut result) };
     if ok == 0 { 0 } else { result as isize }
 }
 

@@ -100,6 +100,22 @@ struct SettingsApp {
     screen: [f32; 2],
     /// Window height the layout needed last time
     height: f32,
+    /// Where the engine said the video was, and when it said so
+    pos: Option<(f64, Instant)>,
+    /// The video's length (seconds, 0: unknown)
+    duration: f64,
+    /// Something on the seek bar is being dragged
+    drag: Option<Drag>,
+    /// When the last seek was sent while dragging (they're spaced out)
+    last_seek: Instant,
+}
+
+/// What's being dragged on the seek bar, and where it is (seconds)
+#[derive(Clone, Copy)]
+enum Drag {
+    Head(f64),
+    LoopStart(f64),
+    LoopEnd(f64),
 }
 
 impl SettingsApp {
@@ -130,9 +146,44 @@ impl SettingsApp {
             thumb_rx: None,
             screen,
             height: 760.0,
+            pos: None,
+            duration: 0.0,
+            drag: None,
+            last_seek: Instant::now(),
         };
-        app.refresh_thumb(&cc.egui_ctx);
+        app.read_position();
+        // The preview shows what's on the desktop now
+        let at = app.pos.map(|(p, _)| p);
+        app.refresh_thumb(&cc.egui_ctx, at, false);
         app
+    }
+
+    fn read_position(&mut self) {
+        let p = ask_engine(MSG_POSITION, 0);
+        self.pos = (p >= 0).then(|| (p as f64 / 1000.0, Instant::now()));
+        let d = ask_engine(MSG_DURATION, 0);
+        if d > 0 {
+            self.duration = d as f64 / 1000.0;
+        }
+    }
+
+    fn playing(&self) -> bool {
+        self.state & STATE_ALIVE != 0 && self.state & (STATE_PAUSED | STATE_COVERED | STATE_VIDEO_FAILED) == 0 && !self.s.video.is_empty()
+    }
+
+    /// Where the video is now: the engine's last answer, moved on by the time
+    /// since (it's asked once a second; the bar moves smoothly in between)
+    fn position_now(&self) -> Option<f64> {
+        let (p, at) = self.pos?;
+        if !self.playing() || self.duration <= 0.0 {
+            return Some(p);
+        }
+        let (a, b) = self.s.loop_range(self.duration);
+        let mut t = p + at.elapsed().as_secs_f64();
+        if t >= b && b > a {
+            t = a + (t - b) % (b - a);
+        }
+        Some(t.min(self.duration))
     }
 
     /// Change a setting: saved, and the engine told
@@ -142,17 +193,28 @@ impl SettingsApp {
     }
 
     fn set_video(&mut self, ctx: &egui::Context, path: String) {
-        self.apply(|s| s.video = path);
-        self.refresh_thumb(ctx);
+        // A new video plays from its start, all of it
+        self.apply(|s| {
+            s.video = path;
+            s.loop_start = 0.0;
+            s.loop_end = 0.0;
+            s.position = 0.0;
+        });
+        self.pos = None;
+        self.duration = 0.0;
+        self.refresh_thumb(ctx, None, false);
     }
 
-    /// Make the preview for the current video, if it isn't made (or being made) yet
-    fn refresh_thumb(&mut self, ctx: &egui::Context) {
-        if self.thumb_for == self.s.video {
+    /// Make the preview: for a new video (unless `again`: then for the same one,
+    /// at `at` seconds, after a seek). The old picture stays until the new one is ready.
+    fn refresh_thumb(&mut self, ctx: &egui::Context, at: Option<f64>, again: bool) {
+        if self.thumb_for == self.s.video && !again {
             return;
         }
+        if self.thumb_for != self.s.video {
+            self.thumb = None;
+        }
         self.thumb_for = self.s.video.clone();
-        self.thumb = None;
         if self.s.video.is_empty() {
             self.thumb_rx = None;
             return;
@@ -161,7 +223,7 @@ impl SettingsApp {
         let video = self.s.video.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let t = crate::thumb::make(&video);
+            let t = crate::thumb::make(&video, at);
             let _ = tx.send((video, t));
             ctx.request_repaint();
         });
@@ -179,10 +241,13 @@ impl SettingsApp {
             if let Ok((video, t)) = rx.try_recv() {
                 self.thumb_rx = None;
                 if video == self.s.video {
-                    self.thumb = t.map(|t| {
+                    if let Some(t) = t {
+                        if self.duration <= 0.0 {
+                            self.duration = t.duration;
+                        }
                         let img = egui::ColorImage::from_rgba_unmultiplied(t.size, &t.rgba);
-                        (ctx.load_texture("thumb", img, TextureOptions::LINEAR), t.video_size, t.duration)
-                    });
+                        self.thumb = Some((ctx.load_texture("thumb", img, TextureOptions::LINEAR), t.video_size, t.duration));
+                    }
                 }
             }
         }
@@ -191,12 +256,17 @@ impl SettingsApp {
             self.last_poll = Instant::now();
             self.state = ask_engine(MSG_STATE, 0);
             self.autostart = crate::autostart::is_on();
-            if !self.recording {
+            if self.drag.is_none() {
+                self.read_position();
+            }
+            if !self.recording && self.drag.is_none() {
                 self.s = Settings::load();
-                self.refresh_thumb(ctx);
+                self.refresh_thumb(ctx, None, false);
             }
         }
-        ctx.request_repaint_after(Duration::from_secs(1));
+        // Smooth seek bar while it plays; otherwise just the once-a-second check
+        let next = if self.playing() { 100 } else { 1000 };
+        ctx.request_repaint_after(Duration::from_millis(next));
     }
 
     fn record_hotkey(&mut self, ctx: &egui::Context) {
@@ -291,12 +361,17 @@ impl eframe::App for SettingsApp {
         if !self.s.video.is_empty() {
             let path = std::path::Path::new(&self.s.video);
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let details = match &self.thumb {
-                Some((_, [vw, vh], d)) if *vw > 0 => {
-                    if *d > 0.0 { format!("{vw} × {vh} · {}", fmt_time(*d)) } else { format!("{vw} × {vh}") }
+            let mut parts = Vec::new();
+            if let Some((_, [vw, vh], _)) = &self.thumb {
+                if *vw > 0 {
+                    parts.push(format!("{vw} × {vh}"));
                 }
-                _ => String::new(),
-            };
+            }
+            // Who decodes it: the graphics card (light) or, if it can't, the processor
+            if self.playing() {
+                parts.push(if self.state & STATE_GPU_DECODING != 0 { "GPU decoding".into() } else { "CPU decoding".into() });
+            }
+            let details = parts.join(" · ");
             let dg = ui.painter().layout_no_wrap(details, font(12.0, Weight::Regular), FAINT);
             let name_w = w - dg.size().x - 12.0;
             let ng = one_line(ui, name, font(14.0, Weight::Medium), TEXT, name_w);
@@ -306,6 +381,9 @@ impl eframe::App for SettingsApp {
             if self.state & STATE_VIDEO_FAILED != 0 {
                 ui.painter().text(pos2(left, y), Align2::LEFT_TOP, "This video couldn't be played.", font(12.0, Weight::Regular), RED);
                 y += 20.0;
+            }
+            if self.duration > 0.0 && self.state & STATE_ALIVE != 0 {
+                y = self.seek_bar(ui, &ctx, left, y + 2.0, w);
             }
         }
         y += 6.0;
@@ -423,6 +501,11 @@ impl eframe::App for SettingsApp {
             self.apply(|s| s.pause_when_covered = !cover);
         }
         y += 54.0;
+        let resume = self.s.resume;
+        if switch_row(ui, pos2(left, y), w, "resume", "Continue where it left off", "After a restart the video picks up from the same spot.", resume, accent) {
+            self.apply(|s| s.resume = !resume);
+        }
+        y += 54.0;
         let auto = self.autostart;
         if switch_row(ui, pos2(left, y), w, "auto", "Start with Windows", "Your video wallpaper comes back after a restart.", auto, accent) {
             crate::autostart::set(!auto);
@@ -453,6 +536,155 @@ impl eframe::App for SettingsApp {
 }
 
 impl SettingsApp {
+    /// The seek bar under the preview, with the loop markers below it. Returns
+    /// the y under it.
+    ///
+    /// - Above the line: click or drag to move the wallpaper to that moment.
+    /// - The two little markers under the line: drag them to loop only the
+    ///   part between them.
+    fn seek_bar(&mut self, ui: &egui::Ui, ctx: &egui::Context, left: f32, y: f32, w: f32) -> f32 {
+        let dur = self.duration;
+        let accent = self.accent;
+        let (a, b) = self.s.loop_range(dur);
+        // While a marker is dragged it shows where it's going
+        let (a, b) = match self.drag {
+            Some(Drag::LoopStart(t)) => (t, b),
+            Some(Drag::LoopEnd(t)) => (a, t),
+            _ => (a, b),
+        };
+        let head = match self.drag {
+            Some(Drag::Head(t)) => t,
+            _ => self.position_now().unwrap_or(a),
+        };
+        let x_of = |t: f64| left + (t / dur).clamp(0.0, 1.0) as f32 * w;
+        let t_of = |x: f32| ((x - left) / w).clamp(0.0, 1.0) as f64 * dur;
+
+        let area = Rect::from_min_size(pos2(left - 6.0, y), vec2(w + 12.0, 30.0));
+        let line_y = y + 9.0;
+        let resp = ui.interact(area, ui.scope_id().with("seek"), Sense::click_and_drag());
+        let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+        // Lower part: the markers; upper part: the line
+        let on_markers = |p: egui::Pos2| p.y > line_y + 5.0;
+        let nearest_marker = |p: egui::Pos2| {
+            let (da, db) = ((p.x - x_of(a)).abs(), (p.x - x_of(b)).abs());
+            if da <= db { (true, da) } else { (false, db) }
+        };
+        if let Some(p) = resp.hover_pos() {
+            let over_marker = on_markers(p) && nearest_marker(p).1 < 12.0;
+            ctx.set_cursor_icon(if over_marker { CursorIcon::ResizeHorizontal } else { CursorIcon::PointingHand });
+        }
+
+        // Start dragging
+        if resp.drag_started() {
+            if let Some(p) = pointer {
+                self.drag = Some(match (on_markers(p), nearest_marker(p)) {
+                    (true, (true, d)) if d < 14.0 => Drag::LoopStart(a),
+                    (true, (false, d)) if d < 14.0 => Drag::LoopEnd(b),
+                    _ => Drag::Head(t_of(p.x).clamp(a, b)),
+                });
+            }
+        }
+        // Dragging
+        if let (Some(d), Some(p)) = (self.drag, pointer) {
+            let t = t_of(p.x);
+            let min_len = (dur * 0.02).clamp(0.5, 2.0);
+            self.drag = Some(match d {
+                Drag::Head(_) => {
+                    let t = t.clamp(a, b);
+                    if self.last_seek.elapsed() >= Duration::from_millis(80) {
+                        self.last_seek = Instant::now();
+                        ask_engine(MSG_SEEK, (t * 1000.0) as usize);
+                    }
+                    Drag::Head(t)
+                }
+                Drag::LoopStart(_) => Drag::LoopStart(t.clamp(0.0, (b - min_len).max(0.0))),
+                Drag::LoopEnd(_) => Drag::LoopEnd(t.clamp((a + min_len).min(dur), dur)),
+            });
+        }
+        // Let go
+        if resp.drag_stopped() {
+            match self.drag.take() {
+                Some(Drag::Head(t)) => self.seek_to(ctx, t),
+                // Right at the start / end means none (the whole video)
+                Some(Drag::LoopStart(t)) => self.apply(|s| s.loop_start = if t < 0.1 { 0.0 } else { t }),
+                Some(Drag::LoopEnd(t)) => self.apply(|s| s.loop_end = if t > dur - 0.1 { 0.0 } else { t }),
+                None => {}
+            }
+            self.read_position();
+        } else if resp.clicked() {
+            if let Some(p) = pointer.filter(|p| !on_markers(*p)) {
+                self.seek_to(ctx, t_of(p.x).clamp(a, b));
+            }
+        }
+
+        // ── Drawing ──
+        let p = ui.painter();
+        let (xa, xb, xh) = (x_of(a), x_of(b), x_of(head));
+        let track = |x0: f32, x1: f32, c: Color32| {
+            p.rect_filled(Rect::from_min_max(pos2(x0, line_y - 2.0), pos2(x1.max(x0), line_y + 2.0)), 2.0, c);
+        };
+        track(left, left + w, Color32::from_rgb(46, 46, 52));
+        track(xa, xb, Color32::from_rgb(78, 78, 88));
+        track(xa, xh.clamp(xa, xb), accent);
+        // The markers: a thin line through the bar and a tab under it
+        let looped = self.s.loop_start > 0.0 || self.s.loop_end > 0.0 || matches!(self.drag, Some(Drag::LoopStart(_) | Drag::LoopEnd(_)));
+        for (x, which) in [(xa, true), (xb, false)] {
+            let hot = pointer.is_some_and(|q| on_markers(q) && nearest_marker(q).0 == which && nearest_marker(q).1 < 12.0)
+                || matches!((self.drag, which), (Some(Drag::LoopStart(_)), true) | (Some(Drag::LoopEnd(_)), false));
+            let c = if hot { Color32::WHITE } else if looped { Color32::from_rgb(200, 200, 210) } else { Color32::from_rgb(120, 120, 130) };
+            p.rect_filled(Rect::from_min_max(pos2(x - 1.0, line_y - 6.0), pos2(x + 1.0, line_y + 6.0)), 1.0, c);
+            let tab = if which {
+                vec![pos2(x - 1.0, line_y + 6.0), pos2(x + 7.0, line_y + 6.0), pos2(x + 7.0, line_y + 13.0), pos2(x - 1.0, line_y + 17.0)]
+            } else {
+                vec![pos2(x + 1.0, line_y + 6.0), pos2(x + 1.0, line_y + 17.0), pos2(x - 7.0, line_y + 13.0), pos2(x - 7.0, line_y + 6.0)]
+            };
+            p.add(Shape::convex_polygon(tab, c, Stroke::NONE));
+        }
+        // The playhead
+        let grabbed = matches!(self.drag, Some(Drag::Head(_)));
+        let r = if grabbed || resp.hovered() && pointer.is_some_and(|q| !on_markers(q)) { 7.0 } else { 6.0 };
+        p.circle_filled(pos2(xh, line_y), r, Color32::WHITE);
+        p.circle_stroke(pos2(xh, line_y), r, Stroke::new(1.0, Color32::from_black_alpha(80)));
+
+        // ── Times under it ──
+        let ty = y + 32.0;
+        let small = font(11.5, Weight::Medium);
+        p.text(pos2(left, ty), Align2::LEFT_TOP, fmt_time(head), small.clone(), DIM);
+        p.text(pos2(left + w, ty), Align2::RIGHT_TOP, fmt_time(dur), small.clone(), FAINT);
+        let middle = match self.drag {
+            Some(Drag::LoopStart(t)) => format!("Loop from {}", fmt_time(t)),
+            Some(Drag::LoopEnd(t)) => format!("Loop until {}", fmt_time(t)),
+            _ if looped => format!("Looping {} – {}", fmt_time(a), fmt_time(b)),
+            _ => "Drag the markers to loop just a part".to_owned(),
+        };
+        let mg = p.layout_no_wrap(middle, font(11.5, Weight::Regular), FAINT);
+        let reset_w = if looped && self.drag.is_none() { 52.0 } else { 0.0 };
+        let mx = left + (w - mg.size().x - reset_w) / 2.0;
+        let mw = mg.size().x;
+        p.galley(pos2(mx, ty), mg, FAINT);
+        if reset_w > 0.0 {
+            let rr = Rect::from_min_size(pos2(mx + mw + 10.0, ty - 2.0), vec2(42.0, 18.0));
+            let rresp = ui.interact(rr, ui.scope_id().with("loop-reset"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let c = if rresp.hovered() { TEXT } else { accent };
+            ui.painter().text(pos2(rr.left(), ty), Align2::LEFT_TOP, "Reset", font(11.5, Weight::SemiBold), c);
+            if rresp.clicked() {
+                self.apply(|s| {
+                    s.loop_start = 0.0;
+                    s.loop_end = 0.0;
+                });
+            }
+        }
+        ty + 24.0
+    }
+
+    /// Move the wallpaper to `t` seconds, and the preview with it
+    fn seek_to(&mut self, ctx: &egui::Context, t: f64) {
+        // (1: exactly there, not the nearest keyframe)
+        ask_engine_with(MSG_SEEK, (t * 1000.0) as usize, 1);
+        self.pos = Some((t, Instant::now()));
+        self.refresh_thumb(ctx, Some(t), true);
+    }
+
     fn status(&self) -> (&'static str, Color32) {
         if self.state == 0 {
             ("Not running", RED)

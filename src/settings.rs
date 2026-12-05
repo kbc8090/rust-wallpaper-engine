@@ -67,6 +67,14 @@ pub struct Settings {
     /// The Windows wallpaper from before the video, put back on quitting
     /// (see wallpaper.rs; empty: a plain colour)
     pub saved_wallpaper: String,
+    /// Loop only part of the video: from `loop_start` to `loop_end` seconds
+    /// (0 and 0: the whole video; `loop_end` 0: to the end)
+    pub loop_start: f64,
+    pub loop_end: f64,
+    /// Continue where it left off after a restart
+    pub resume: bool,
+    /// Where it was when the engine last stopped (seconds), for `resume`
+    pub position: f64,
 }
 
 impl Default for Settings {
@@ -77,6 +85,10 @@ impl Default for Settings {
             hotkey: Hotkey::parse("Alt+F12"),
             pause_when_covered: true,
             saved_wallpaper: String::new(),
+            loop_start: 0.0,
+            loop_end: 0.0,
+            resume: true,
+            position: 0.0,
         }
     }
 }
@@ -106,6 +118,10 @@ impl Settings {
                 "hotkey" => s.hotkey = if v.is_empty() { None } else { Hotkey::parse(v) },
                 "pause_when_covered" => s.pause_when_covered = v == "1",
                 "saved_wallpaper" => s.saved_wallpaper = v.to_owned(),
+                "loop_start" => s.loop_start = secs(v),
+                "loop_end" => s.loop_end = secs(v),
+                "resume" => s.resume = v == "1",
+                "position" => s.position = secs(v),
                 _ => {}
             }
         }
@@ -114,12 +130,16 @@ impl Settings {
 
     pub fn save(&self) {
         let text = format!(
-            "video={}\nscale={}\nhotkey={}\npause_when_covered={}\nsaved_wallpaper={}\n",
+            "video={}\nscale={}\nhotkey={}\npause_when_covered={}\nsaved_wallpaper={}\nloop_start={:.3}\nloop_end={:.3}\nresume={}\nposition={:.3}\n",
             self.video,
             self.scale.key(),
             self.hotkey.map(|h| h.to_string()).unwrap_or_default(),
             if self.pause_when_covered { "1" } else { "0" },
             self.saved_wallpaper,
+            self.loop_start,
+            self.loop_end,
+            if self.resume { "1" } else { "0" },
+            self.position,
         );
         // Written beside it and then swapped in, so the other process never
         // reads a half-written file
@@ -130,6 +150,12 @@ impl Settings {
         }
     }
 
+    /// Where the loop starts and ends (seconds); `duration` stands in for "to the end"
+    pub fn loop_range(&self, duration: f64) -> (f64, f64) {
+        let end = if self.loop_end > 0.0 { self.loop_end } else { duration };
+        (self.loop_start.max(0.0), end)
+    }
+
     /// Load the newest settings, change them, save them; returns the result
     pub fn update(change: impl FnOnce(&mut Settings)) -> Settings {
         let mut s = Settings::load();
@@ -137,4 +163,9 @@ impl Settings {
         s.save();
         s
     }
+}
+
+/// A number of seconds from the file (0 if it isn't one)
+fn secs(v: &str) -> f64 {
+    v.parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(0.0)
 }

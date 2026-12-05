@@ -8,6 +8,10 @@
 
 [![Build](https://github.com/kbc8090/rust-wallpaper-engine/actions/workflows/build.yaml/badge.svg)](https://github.com/kbc8090/rust-wallpaper-engine/actions/workflows/build.yaml)
 
+<!-- SCREENSHOT: the settings window with a video chosen (the preview, seek bar
+     and switches showing). Just the window, PNG, saved as docs/settings.png. -->
+<img src="docs/settings.png" width="440" alt="The settings window: a preview of the video, the seek bar, scaling and the shortcut">
+
 </div>
 
 ---
@@ -23,6 +27,9 @@ same folder.
 - **Any video as the wallpaper**, playing behind your desktop icons, on every screen.
   It loops forever with no sound.
 - **Fill, Fit, Stretch or Center**, to choose how the video fills the screen.
+- **A seek bar** in the settings window: drag it and the wallpaper jumps there. Two markers
+  under it loop just part of the video (the file itself is never changed).
+- **Continues where it left off** after a restart, instead of from the beginning.
 - **Tray icon.** Left-click opens the settings, right-click opens a quick menu: pause, scaling,
   start with Windows, quit.
 - **A play/pause shortcut** (Alt+F12 to start with). Choose any other in the settings.

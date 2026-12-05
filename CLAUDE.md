@@ -60,8 +60,30 @@ https://github.com/kbc8090/rust-mediaplayer (same build setup and habits).
   video frame can stick). If he picked a new picture meanwhile, that stays.
 - **Shortcut:** RegisterHotKey on the engine window; the settings window
   sends MSG_HOTKEY_OFF while a new one is typed, then MSG_RELOAD.
-- **Preview:** `thumb.rs` has mpv save one frame (10% in) as a PNG with
-  `vo=image` in a temp folder, deleted straight after.
+- **Seek bar** (settings window, `ui.rs` `seek_bar`): above the line = seek
+  (keyframe seeks every 80 ms while dragging, an exact one on release, then a
+  new preview at that spot); the two tabs under it = the loop (mpv
+  `ab-loop-a`/`ab-loop-b`, settings `loop_start`/`loop_end`, 0 = file
+  start/end). Seeks are kept inside the loop (mpv only loops when it *passes*
+  B). The engine answers MSG_POSITION / MSG_DURATION in ms; the window asks
+  once a second and moves the head on by itself in between.
+- **Continue where it left off:** the engine saves `position` on quit, on
+  sign-out/shutdown (WM_ENDSESSION) and on sleep (PBT_APMSUSPEND), and starts
+  there with mpv's `start` (set before each loadfile; loops still go back to
+  the loop's / file's start). Screens changing or Explorer restarting keep
+  the current spot. A new video resets position and loop.
+- **Memory:** `demuxer-readahead-secs=1`, `demuxer-max-bytes=16MiB`,
+  `demuxer-max-back-bytes=0` (a back buffer only helps loops shorter than it;
+  a 344 MB file never fits). The details line says "GPU decoding" or "CPU
+  decoding" (`hwdec-current`): CPU decoding costs more memory and CPU, so
+  check it first when usage looks high. Kyle measured ~160 MB with a 1080p
+  Pexels clip before the buffer change (Dec 2026).
+- **Icon:** "Sunset" (Kyle's pick from six mockups, Dec 2026): a landscape
+  in orange/pink with a cream sun and purple mountains. Drawn by a Pillow
+  script (not in the repo); `assets/icon.ico` has 16–256 px.
+- **Preview:** `thumb.rs` has mpv save one frame (where the wallpaper is
+  now, or 10% in) as a PNG with `vo=image` in a temp folder, deleted
+  straight after.
 - `build.rs`: icon (resource id 1, also the tray icon) and the libmpv
   delay-load, as in the media player.
 - `.github/workflows/build.yaml`: downloads the newest libmpv (SourceForge,
@@ -72,5 +94,6 @@ https://github.com/kbc8090/rust-mediaplayer (same build setup and habits).
 
 `%APPDATA%\rust-wallpaper-engine\settings.txt`: `video`, `scale`
 (fill/fit/stretch/center), `hotkey` (e.g. `Alt+F12`, empty = none),
-`pause_when_covered` (1/0), `saved_wallpaper`. "Start with Windows" is the
+`pause_when_covered` (1/0), `saved_wallpaper`, `loop_start`, `loop_end`,
+`resume` (1/0), `position` (seconds). "Start with Windows" is the
 `RustWallpaper` value in HKCU\...\CurrentVersion\Run.
