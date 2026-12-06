@@ -54,14 +54,16 @@ https://github.com/kbc8090/rust-mediaplayer (same build setup and habits).
 - **Pause when covered:** Windows tells the engine when a window comes to
   the front, is minimized/restored, shown/hidden, moved/resized or cloaked
   (SetWinEventHook, `watch_windows`, a few narrow event ranges, out of
-  context). Then every top-level window is checked (`covered_screens`): right
+  context; moves/resizes only for the foreground program, `follow_foreground`,
+  since system-wide they fire on every mouse move; hooks only while "pause
+  when covered" is on and a video shows). Then every top-level window is checked (`covered_screens`): right
   away, and once more 100 ms later (the window may still be changing; a drag
   sends dozens of events, one later check covers them). A screen with a
   maximized or full-screen window on it pauses ("resting"). A 5-second timer checks again as a safety net (and
   that Explorer and the video are fine). Kyle asked for this over the old
   once-a-second check (Dec 2026). The settings window lists each screen
   ("Main", others named by side: `desktop::screen_names`) under the video's
-  name when some play and others rest (MSG_SCREEN_AT, asked per monitor; Kyle picked this, "B",
+  name when some play and others rest (MSG_SCREENS: 2 bits per monitor, matched by rectangle; Kyle picked this, "B",
   over a pill per screen); the header pill then says "Playing on 1 of 2". Not only the foreground one: Kyle had full-screen browsers on both
   monitors and the unfocused one kept playing (20% GPU). Skipped: minimized,
   cloaked (DWM), click-through (WS_EX_TRANSPARENT), see-through layered and

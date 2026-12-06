@@ -115,7 +115,7 @@ pub fn screen_names(rects: &[RECT]) -> Vec<String> {
     side.iter()
         .enumerate()
         .map(|(i, &n)| {
-            if i > 0 && side.iter().filter(|&&m| m == n).count() > 1 || i > 0 && n == "Main" {
+            if i > 0 && (n == "Main" || side.iter().filter(|&&m| m == n).count() > 1) {
                 format!("Screen {}", i + 1)
             } else {
                 n.to_owned()

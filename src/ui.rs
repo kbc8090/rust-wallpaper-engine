@@ -143,7 +143,7 @@ impl SettingsApp {
         let mut app = SettingsApp {
             s: Settings::load(),
             state: ask_engine(MSG_STATE, 0),
-            screens: read_screens(),
+            screens: read_screens().unwrap_or_default(),
             autostart: crate::autostart::is_on(),
             last_poll: Instant::now(),
             recording: false,
@@ -262,7 +262,9 @@ impl SettingsApp {
         if self.last_poll.elapsed() >= Duration::from_millis(900) {
             self.last_poll = Instant::now();
             self.state = ask_engine(MSG_STATE, 0);
-            self.screens = read_screens();
+            if let Some(list) = read_screens() {
+                self.screens = list;
+            }
             self.autostart = crate::autostart::is_on();
             if self.drag.is_none() {
                 self.read_position();
@@ -330,14 +332,7 @@ impl eframe::App for SettingsApp {
 
         // ── Header ──
         ui.painter().text(pos2(left, y), Align2::LEFT_TOP, APP_NAME, font(22.0, Weight::SemiBold), TEXT);
-        // (when screens differ, each is listed under the video's name)
-        let (status, dot) = if self.screens_differ() {
-            let n = self.screens.iter().filter(|s| !s.1).count();
-            (format!("Playing on {n} of {}", self.screens.len()), GREEN)
-        } else {
-            let (t, c) = self.status();
-            (t.to_owned(), c)
-        };
+        let (status, dot) = self.status();
         let g = ui.painter().layout_no_wrap(status, font(12.0, Weight::Medium), DIM);
         let pill = Rect::from_min_size(pos2(left + w - g.size().x - 30.0, y + 3.0), vec2(g.size().x + 30.0, 26.0));
         ui.painter().rect_filled(pill, 13.0, CARD);
@@ -729,17 +724,17 @@ impl SettingsApp {
         self.refresh_thumb(ctx, Some(t), true);
     }
 
-    /// Some screens play and others rest
+    /// Some screens play and others rest (then each is listed under the
+    /// video's name)
     fn screens_differ(&self) -> bool {
         self.state & STATE_ALIVE != 0
             && self.state & (STATE_PAUSED | STATE_VIDEO_FAILED) == 0
-            && !self.s.video.is_empty()
-            && self.screens.iter().any(|s| s.1)
-            && self.screens.iter().any(|s| !s.1)
+            && self.screens.iter().any(|s| s.1) && self.screens.iter().any(|s| !s.1)
     }
 
-    fn status(&self) -> (&'static str, Color32) {
-        if self.state == 0 {
+    /// The header's status pill
+    fn status(&self) -> (String, Color32) {
+        let (text, color) = if self.state == 0 {
             ("Not running", RED)
         } else if self.s.video.is_empty() {
             ("No video", FAINT)
@@ -747,33 +742,41 @@ impl SettingsApp {
             ("Can't play", RED)
         } else if self.state & STATE_PAUSED != 0 {
             ("Paused", AMBER)
+        } else if self.screens_differ() {
+            let n = self.screens.iter().filter(|s| !s.1).count();
+            return (format!("Playing on {n} of {}", self.screens.len()), GREEN);
         } else if self.state & STATE_COVERED != 0 {
             ("Resting", self.accent)
         } else {
             ("Playing", GREEN)
-        }
+        };
+        (text.to_owned(), color)
     }
 }
 
-/// Which screens play and which rest (see `MSG_SCREEN_AT`), left to right.
-/// Empty with one screen, or if the engine has no video window on one of them
-/// (not running, or the screens just changed and it hasn't caught up yet).
-fn read_screens() -> Vec<(String, bool)> {
+/// Which screens play and which rest (see `MSG_SCREENS`), left to right.
+/// None if the engine didn't answer (keep what was shown); empty with one
+/// screen, or if the engine has no video window on one of them (no video, or
+/// the screens just changed and it hasn't caught up yet).
+fn read_screens() -> Option<Vec<(String, bool)>> {
+    let r = ask_engine(MSG_SCREENS, 0);
+    if r & 1 == 0 {
+        return None;
+    }
     let rects = crate::desktop::monitors();
     if rects.len() < 2 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let mut list = Vec::new();
-    for (r, name) in rects.iter().zip(crate::desktop::screen_names(&rects)) {
-        let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-        match ask_engine_with(MSG_SCREEN_AT, x as isize as usize, y as isize) {
-            1 => list.push((r.left, name, false)),
-            2 => list.push((r.left, name, true)),
-            _ => return Vec::new(),
+    for (i, (rect, name)) in rects.iter().zip(crate::desktop::screen_names(&rects)).enumerate().take(30) {
+        match (r >> (1 + 2 * i)) & 3 {
+            1 => list.push((rect.left, name, false)),
+            2 => list.push((rect.left, name, true)),
+            _ => return Some(Vec::new()),
         }
     }
     list.sort_by_key(|s| s.0);
-    list.into_iter().map(|(_, n, c)| (n, c)).collect()
+    Some(list.into_iter().map(|(_, n, c)| (n, c)).collect())
 }
 
 /// Where the video goes in the preview `card` for a scaling mode, and the part

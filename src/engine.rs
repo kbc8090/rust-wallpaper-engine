@@ -11,7 +11,7 @@ use crate::win::*;
 use crate::{autostart, wallpaper};
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, Ordering};
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -69,6 +69,10 @@ static COVER_PENDING: AtomicBool = AtomicBool::new(false);
 static LOCKED: AtomicBool = AtomicBool::new(false);
 /// Windows turned the screens off (they sleep, the PC doesn't)
 static SCREENS_OFF: AtomicBool = AtomicBool::new(false);
+/// The hook for windows moving and resizing, kept on the foreground program
+/// only (see `follow_foreground`), and that program's process id
+static LOCATION_HOOK: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
+static FOLLOWED_PID: AtomicU32 = AtomicU32::new(0);
 
 struct Screen {
     /// The screen, in desktop pixels
@@ -76,7 +80,8 @@ struct Screen {
     /// Our window behind the desktop icons, that mpv draws in
     window: HWND,
     player: Option<Player>,
-    /// A full-screen or maximized window is in front of it
+    /// A full-screen or maximized window is in front of it, and the video
+    /// rests for it (never set while "pause when covered" is off)
     covered: bool,
 }
 
@@ -165,6 +170,7 @@ pub fn run() {
             return;
         }
         TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
+        MAIN_WINDOW.store(hwnd as isize, Ordering::Relaxed);
 
         let settings = Settings::load();
         let no_video = settings.video.is_empty();
@@ -193,8 +199,6 @@ pub fn run() {
                 e.open_ui();
             }
         });
-        MAIN_WINDOW.store(hwnd as isize, Ordering::Relaxed);
-        with(|e| e.hooks = watch_windows());
         // Locking/unlocking, and the screens turning off/on (Windows says
         // at once whether they're on now)
         WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
@@ -261,7 +265,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             })
             .unwrap_or(0),
             MSG_POSITION => with(|e| e.position().map_or(-1, |t| (t * 1000.0) as isize)).unwrap_or(-1),
-            MSG_SCREEN_AT => with(|e| e.screen_at(wp as isize as i32, lp as i32)).unwrap_or(0),
+            MSG_SCREENS => with(|e| e.screens_state()).unwrap_or(0),
             MSG_DURATION => with(|e| e.duration().map_or(-1, |d| (d * 1000.0) as isize)).unwrap_or(-1),
             MSG_SEEK => with(|e| {
                 e.seek(wp as f64 / 1000.0, lp != 0);
@@ -334,7 +338,7 @@ impl Engine {
         self.user_paused
             || LOCKED.load(Ordering::Relaxed)
             || SCREENS_OFF.load(Ordering::Relaxed)
-            || (self.settings.pause_when_covered && covered)
+            || covered
     }
 
     /// Close every video window
@@ -430,7 +434,9 @@ impl Engine {
             let player = Player::new(window, &self.settings.video, self.settings.scale, paused, span);
             self.screens.push(Screen { rect, window, player, covered: false });
         }
-        self.update_covered();
+        self.sync_hooks();
+        self.find_covered();
+        self.apply_pause();
         self.update_tip();
     }
 
@@ -460,20 +466,46 @@ impl Engine {
 
     /// Pause the screens a window covers, play the others
     fn update_covered(&mut self) {
-        let covered = if self.settings.pause_when_covered && !self.screens.is_empty() { covered_screens() } else { Vec::new() };
-        let mut changed = false;
-        for i in 0..self.screens.len() {
-            let c = covered.iter().any(|&r| same_rect(r, self.screens[i].rect));
-            changed |= c != self.screens[i].covered;
-            self.screens[i].covered = c;
-            let paused = self.paused_for(c);
-            if let Some(p) = &mut self.screens[i].player {
-                p.set_pause(paused);
-            }
-        }
+        let changed = self.find_covered();
+        self.apply_pause();
         if changed {
             self.update_tip();
         }
+    }
+
+    /// Which screens a window covers now; true if that changed
+    fn find_covered(&mut self) -> bool {
+        let covered = if self.settings.pause_when_covered && !self.screens.is_empty() { covered_screens() } else { Vec::new() };
+        let mut changed = false;
+        for s in &mut self.screens {
+            let c = covered.iter().any(|&r| same_rect(r, s.rect));
+            changed |= c != s.covered;
+            s.covered = c;
+        }
+        changed
+    }
+
+    /// Watch windows only while it matters: "pause when covered" is on and a
+    /// video shows
+    fn sync_hooks(&mut self) {
+        let want = self.settings.pause_when_covered && !self.screens.is_empty();
+        if want && self.hooks.is_empty() {
+            self.hooks = watch_windows();
+            unsafe { follow_foreground(GetForegroundWindow()) };
+        } else if !want && !self.hooks.is_empty() {
+            self.unhook();
+        }
+    }
+
+    fn unhook(&mut self) {
+        for h in self.hooks.drain(..) {
+            unsafe { UnhookWinEvent(h) };
+        }
+        let old = LOCATION_HOOK.swap(null_mut(), Ordering::Relaxed);
+        if !old.is_null() {
+            unsafe { UnhookWinEvent(old) };
+        }
+        FOLLOWED_PID.store(0, Ordering::Relaxed);
     }
 
     fn toggle(&mut self) {
@@ -535,7 +567,9 @@ impl Engine {
                 }
             }
         }
-        self.update_covered();
+        self.sync_hooks();
+        self.find_covered();
+        self.apply_pause();
         self.update_tip();
     }
 
@@ -560,7 +594,7 @@ impl Engine {
         if self.screens.iter().any(|s| s.player.as_ref().is_some_and(|p| p.failed)) {
             s |= STATE_VIDEO_FAILED;
         }
-        if self.settings.pause_when_covered && !self.screens.is_empty() && self.screens.iter().all(|s| s.covered) {
+        if !self.screens.is_empty() && self.screens.iter().all(|s| s.covered) {
             s |= STATE_COVERED;
         }
         if self.screens.iter().any(|s| s.player.as_ref().is_some_and(|p| p.hw)) {
@@ -569,14 +603,20 @@ impl Engine {
         s
     }
 
-    /// See `MSG_SCREEN_AT`
-    fn screen_at(&self, x: i32, y: i32) -> isize {
-        let inside = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-        match self.screens.iter().find(|s| inside(&s.rect)) {
-            None => 0,
-            Some(s) if s.covered && self.settings.pause_when_covered => 2,
-            Some(_) => 1,
+    /// See `MSG_SCREENS`: for each monitor (as `desktop::monitors` lists them
+    /// now, the settings window lists them the same way), 1 plays, 2 rests, 0
+    /// no video window on it
+    fn screens_state(&self) -> isize {
+        let mut s = 1;
+        for (i, m) in desktop::monitors().into_iter().take(30).enumerate() {
+            let v = match self.screens.iter().find(|s| same_rect(s.rect, m)) {
+                None => 0,
+                Some(s) if s.covered => 2,
+                Some(_) => 1,
+            };
+            s |= v << (1 + 2 * i);
         }
+        s
     }
 
     // ── Tray icon ────────────────────────────────────────────────────────────
@@ -596,21 +636,21 @@ impl Engine {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let covered = |s: &Screen| s.covered && self.settings.pause_when_covered;
+            let covered = self.screens.iter().filter(|s| s.covered).count();
             if self.user_paused {
                 format!("{APP_NAME}\nPaused: {name}")
-            } else if self.screens.len() > 1 && self.screens.iter().any(covered) {
+            } else if covered > 0 && covered < self.screens.len() {
                 // Which screen does what (names as in the settings window)
                 let names = screen_names(&self.screens.iter().map(|s| s.rect).collect::<Vec<_>>());
                 let each: Vec<String> = self
                     .screens
                     .iter()
                     .zip(names)
-                    .map(|(s, n)| format!("{n}: {}", if covered(s) { "resting" } else { "playing" }))
+                    .map(|(s, n)| format!("{n}: {}", if s.covered { "resting" } else { "playing" }))
                     .collect();
                 // (the list before the name: the tip is cut at 127 characters)
                 format!("{APP_NAME}\n{}\n{name}", each.join(", "))
-            } else if self.screens.iter().any(covered) {
+            } else if covered > 0 {
                 format!("{APP_NAME}\nResting while a window covers the desktop: {name}")
             } else {
                 format!("{APP_NAME}\nPlaying: {name}")
@@ -663,14 +703,12 @@ impl Engine {
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &d);
             UnregisterHotKey(self.hwnd, HOTKEY_ID);
-            for h in self.hooks.drain(..) {
-                UnhookWinEvent(h);
-            }
             WTSUnRegisterSessionNotification(self.hwnd);
             if self.display_note != 0 {
                 UnregisterPowerSettingNotification(self.display_note);
             }
         }
+        self.unhook();
         if let Some(mut child) = self.ui.take() {
             let _ = child.kill();
         }
@@ -743,15 +781,17 @@ fn show_menu(hwnd: HWND) {
 }
 
 /// Ask Windows to tell us when a window comes to the front, is minimized or
-/// restored, appears, disappears, moves or resizes (maximizing included), or is
-/// cloaked. Each is a few narrow ranges: the in-between events (text changes,
-/// focus inside a window, ...) are far more frequent and say nothing here.
+/// restored, appears, disappears, or is cloaked. Each is a few narrow ranges:
+/// the in-between events (text changes, focus inside a window, ...) are far
+/// more frequent and say nothing here. Moving and resizing (maximizing, going
+/// full screen) is watched for the foreground program only (`follow_foreground`):
+/// system-wide it also fires for every move of the mouse pointer and caret.
+/// A background window that maximizes by itself is caught by the 5-second check.
 fn watch_windows() -> Vec<HWINEVENTHOOK> {
     let ranges = [
         (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
         (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
         (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
-        (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
         (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
     ];
     ranges
@@ -769,7 +809,10 @@ fn watch_windows() -> Vec<HWINEVENTHOOK> {
 /// checked right away, then once more 100 ms later: the window may still be
 /// on its way (minimizing, a game leaving full screen after Alt+Tab), and
 /// dragging a window sends dozens a second, which that one later check covers.
-unsafe extern "system" fn window_changed(_: HWINEVENTHOOK, _event: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
+unsafe extern "system" fn window_changed(_: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
+    if event == EVENT_SYSTEM_FOREGROUND {
+        unsafe { follow_foreground(hwnd) };
+    }
     if object != OBJID_WINDOW || child != CHILDID_SELF as i32 || hwnd.is_null() {
         return;
     }
@@ -779,6 +822,21 @@ unsafe extern "system" fn window_changed(_: HWINEVENTHOOK, _event: u32, hwnd: HW
         return;
     }
     recheck();
+}
+
+/// Move the moving/resizing hook to the program that owns `hwnd` (now in front)
+unsafe fn follow_foreground(hwnd: HWND) {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid == 0 || pid == FOLLOWED_PID.swap(pid, Ordering::Relaxed) {
+        return;
+    }
+    let range = (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE);
+    let new = unsafe { SetWinEventHook(range.0, range.1, null_mut(), Some(window_changed), pid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) };
+    let old = LOCATION_HOOK.swap(new, Ordering::Relaxed);
+    if !old.is_null() {
+        unsafe { UnhookWinEvent(old) };
+    }
 }
 
 /// Check what covers the screens (and pause or play) now, and once more 100 ms
