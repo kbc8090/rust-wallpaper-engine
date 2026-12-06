@@ -64,6 +64,11 @@ const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f
 static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
 /// A covering check is already on its way (TIMER_COVER is set)
 static COVER_PENDING: AtomicBool = AtomicBool::new(false);
+/// The PC is locked (Win+L, or the lock screen after waking). Kept outside the
+/// engine so the news is never lost while the engine is busy.
+static LOCKED: AtomicBool = AtomicBool::new(false);
+/// Windows turned the screens off (they sleep, the PC doesn't)
+static SCREENS_OFF: AtomicBool = AtomicBool::new(false);
 
 struct Screen {
     /// The screen, in desktop pixels
@@ -89,13 +94,8 @@ struct Engine {
     icon: HICON,
     /// The settings window's process, while it's open
     ui: Option<std::process::Child>,
-    /// Seconds without video windows although a video is chosen (retries now and then)
     /// Windows' window-change notifications (see `watch_windows`)
     hooks: Vec<HWINEVENTHOOK>,
-    /// The PC is locked (Win+L, or the lock screen after waking)
-    locked: bool,
-    /// Windows turned the screens off (they sleep, the PC doesn't)
-    screens_off: bool,
     /// Asked Windows to say when the screens turn off and on
     display_note: HPOWERNOTIFY,
     /// Shut down already (the wallpaper was put back)
@@ -180,8 +180,6 @@ pub fn run() {
                 icon: load_icon(),
                 ui: None,
                 hooks: Vec::new(),
-                locked: false,
-                screens_off: false,
                 display_note: 0,
                 done: false,
             })
@@ -263,7 +261,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             })
             .unwrap_or(0),
             MSG_POSITION => with(|e| e.position().map_or(-1, |t| (t * 1000.0) as isize)).unwrap_or(-1),
-            MSG_SCREENS => with(|e| e.screens_state()).unwrap_or(0),
+            MSG_SCREEN_AT => with(|e| e.screen_at(wp as isize as i32, lp as i32)).unwrap_or(0),
             MSG_DURATION => with(|e| e.duration().map_or(-1, |d| (d * 1000.0) as isize)).unwrap_or(-1),
             MSG_SEEK => with(|e| {
                 e.seek(wp as f64 / 1000.0, lp != 0);
@@ -281,11 +279,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     let (g, d) = (&note.PowerSetting, &GUID_CONSOLE_DISPLAY_STATE);
                     if (g.data1, g.data2, g.data3, g.data4) == (d.data1, d.data2, d.data3, d.data4) {
                         // 0 off, 1 on, 2 dimmed (still on)
-                        let off = note.Data[0] == 0;
-                        with(|e| {
-                            e.screens_off = off;
-                            e.update_covered();
-                        });
+                        SCREENS_OFF.store(note.Data[0] == 0, Ordering::Relaxed);
+                        recheck();
                     }
                 }
                 1
@@ -293,11 +288,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             // Locked or unlocked: pause or play
             WM_WTSSESSION_CHANGE => {
                 if wp == WTS_SESSION_LOCK as usize || wp == WTS_SESSION_UNLOCK as usize {
-                    let locked = wp == WTS_SESSION_LOCK as usize;
-                    with(|e| {
-                        e.locked = locked;
-                        e.update_covered();
-                    });
+                    LOCKED.store(wp == WTS_SESSION_LOCK as usize, Ordering::Relaxed);
+                    recheck();
                 }
                 0
             }
@@ -339,7 +331,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 impl Engine {
     fn paused_for(&self, covered: bool) -> bool {
-        self.user_paused || self.locked || self.screens_off || (self.settings.pause_when_covered && covered)
+        self.user_paused
+            || LOCKED.load(Ordering::Relaxed)
+            || SCREENS_OFF.load(Ordering::Relaxed)
+            || (self.settings.pause_when_covered && covered)
     }
 
     /// Close every video window
@@ -574,16 +569,14 @@ impl Engine {
         s
     }
 
-    /// See `MSG_SCREENS`
-    fn screens_state(&self) -> isize {
-        let n = self.screens.len().min(23);
-        let mut s = 1 | (n as isize) << 1;
-        for (i, scr) in self.screens.iter().take(n).enumerate() {
-            if scr.covered && self.settings.pause_when_covered {
-                s |= 1 << (8 + i);
-            }
+    /// See `MSG_SCREEN_AT`
+    fn screen_at(&self, x: i32, y: i32) -> isize {
+        let inside = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        match self.screens.iter().find(|s| inside(&s.rect)) {
+            None => 0,
+            Some(s) if s.covered && self.settings.pause_when_covered => 2,
+            Some(_) => 1,
         }
-        s
     }
 
     // ── Tray icon ────────────────────────────────────────────────────────────
@@ -615,7 +608,8 @@ impl Engine {
                     .zip(names)
                     .map(|(s, n)| format!("{n}: {}", if covered(s) { "resting" } else { "playing" }))
                     .collect();
-                format!("{APP_NAME}: {name}\n{}", each.join(", "))
+                // (the list before the name: the tip is cut at 127 characters)
+                format!("{APP_NAME}\n{}\n{name}", each.join(", "))
             } else if self.screens.iter().any(covered) {
                 format!("{APP_NAME}\nResting while a window covers the desktop: {name}")
             } else {
@@ -779,15 +773,21 @@ unsafe extern "system" fn window_changed(_: HWINEVENTHOOK, _event: u32, hwnd: HW
     if object != OBJID_WINDOW || child != CHILDID_SELF as i32 || hwnd.is_null() {
         return;
     }
-    unsafe {
-        if GetAncestor(hwnd, GA_ROOT) != hwnd {
-            return;
-        }
-        if !COVER_PENDING.swap(true, Ordering::Relaxed) {
-            SetTimer(MAIN_WINDOW.load(Ordering::Relaxed) as HWND, TIMER_COVER, 100, None);
-            // (skipped if the engine is busy right now: the later check covers it)
-            with(|e| e.update_covered());
-        }
+    // (a window that's already gone by now, closed or destroyed, counts too:
+    // it may have been the one covering a screen)
+    if unsafe { IsWindow(hwnd) != 0 && GetAncestor(hwnd, GA_ROOT) != hwnd } {
+        return;
+    }
+    recheck();
+}
+
+/// Check what covers the screens (and pause or play) now, and once more 100 ms
+/// later (see `window_changed`)
+fn recheck() {
+    if !COVER_PENDING.swap(true, Ordering::Relaxed) {
+        unsafe { SetTimer(MAIN_WINDOW.load(Ordering::Relaxed) as HWND, TIMER_COVER, 100, None) };
+        // (skipped if the engine is busy right now: the later check covers it)
+        with(|e| e.update_covered());
     }
 }
 

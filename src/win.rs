@@ -32,10 +32,9 @@ pub const MSG_DURATION: u32 = WM_APP + 17;
 /// Jump to `wparam` milliseconds; `lparam` 1: to that very frame, 0: the
 /// nearest keyframe (quick, while dragging)
 pub const MSG_SEEK: u32 = WM_APP + 18;
-/// Which screens play and which rest: bit 0 = answered, bits 1–6 = how many
-/// screens (main screen first, as `desktop::monitors`), bit 8 + i = screen i
-/// is covered by a window
-pub const MSG_SCREENS: u32 = WM_APP + 19;
+/// What the screen at desktop point (`wparam`, `lparam`) does: 1 plays, 2
+/// rests (a window covers it), 0 no video window there (yet)
+pub const MSG_SCREEN_AT: u32 = WM_APP + 19;
 
 /// The engine answered (0 means it didn't)
 pub const STATE_ALIVE: isize = 1;

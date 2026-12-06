@@ -61,7 +61,7 @@ https://github.com/kbc8090/rust-mediaplayer (same build setup and habits).
   that Explorer and the video are fine). Kyle asked for this over the old
   once-a-second check (Dec 2026). The settings window lists each screen
   ("Main", others named by side: `desktop::screen_names`) under the video's
-  name when some play and others rest (MSG_SCREENS; Kyle picked this, "B",
+  name when some play and others rest (MSG_SCREEN_AT, asked per monitor; Kyle picked this, "B",
   over a pill per screen); the header pill then says "Playing on 1 of 2". Not only the foreground one: Kyle had full-screen browsers on both
   monitors and the unfocused one kept playing (20% GPU). Skipped: minimized,
   cloaked (DWM), click-through (WS_EX_TRANSPARENT), see-through layered and
@@ -69,7 +69,9 @@ https://github.com/kbc8090/rust-mediaplayer (same build setup and habits).
 - **Pause when locked or the screens are off** (Kyle's ask, Dec 2026):
   WM_WTSSESSION_CHANGE (lock/unlock, WTSRegisterSessionNotification) and
   GUID_CONSOLE_DISPLAY_STATE (RegisterPowerSettingNotification: 0 off, 1 on,
-  2 dimmed = on). `paused_for` combines these with his own pause and covering.
+  2 dimmed = on), kept in statics (`LOCKED`, `SCREENS_OFF`) so they're never
+  lost while the engine is borrowed. `paused_for` combines these with his own
+  pause and covering.
 - **The Windows wallpaper** (`wallpaper.rs`) is never replaced: the video
   covers it. At start its path is saved (and the picture copied to
   `%APPDATA%\rust-wallpaper-engine\saved-wallpaper.*`); on quit it's set

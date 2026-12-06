@@ -755,18 +755,23 @@ impl SettingsApp {
     }
 }
 
-/// Which screens play and which rest (see `MSG_SCREENS`), left to right.
-/// Empty with one screen, or if the engine didn't answer.
+/// Which screens play and which rest (see `MSG_SCREEN_AT`), left to right.
+/// Empty with one screen, or if the engine has no video window on one of them
+/// (not running, or the screens just changed and it hasn't caught up yet).
 fn read_screens() -> Vec<(String, bool)> {
-    let r = ask_engine(MSG_SCREENS, 0);
-    let n = ((r >> 1) & 0x3F) as usize;
-    if r & 1 == 0 || n < 2 {
+    let rects = crate::desktop::monitors();
+    if rects.len() < 2 {
         return Vec::new();
     }
-    let rects = crate::desktop::monitors();
-    let names = if rects.len() == n { crate::desktop::screen_names(&rects) } else { (1..=n).map(|i| format!("Screen {i}")).collect() };
-    let mut list: Vec<(i32, String, bool)> =
-        names.into_iter().enumerate().map(|(i, name)| (rects.get(i).map_or(i as i32, |r| r.left), name, r >> (8 + i) & 1 != 0)).collect();
+    let mut list = Vec::new();
+    for (r, name) in rects.iter().zip(crate::desktop::screen_names(&rects)) {
+        let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        match ask_engine_with(MSG_SCREEN_AT, x as isize as usize, y as isize) {
+            1 => list.push((r.left, name, false)),
+            2 => list.push((r.left, name, true)),
+            _ => return Vec::new(),
+        }
+    }
     list.sort_by_key(|s| s.0);
     list.into_iter().map(|(_, n, c)| (n, c)).collect()
 }
