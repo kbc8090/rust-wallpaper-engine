@@ -14,7 +14,7 @@ use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontData, FontFamily, FontId, Rect, Sense, Shape,
     Stroke, StrokeKind, TextureHandle, TextureOptions,
 };
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -101,7 +101,13 @@ struct SettingsApp {
     thumb: Option<(TextureHandle, [u32; 2], f64)>,
     /// The video the preview is for (or is being made for)
     thumb_for: String,
-    thumb_rx: Option<Receiver<(String, Option<Thumb>)>>,
+    /// Asks the preview helper (one background thread, `thumb_helper`) for a
+    /// picture: (request number, video, where)
+    thumb_tx: Sender<ThumbAsk>,
+    thumb_rx: Receiver<ThumbDone>,
+    /// The last request sent, and the one whose picture is shown
+    thumb_asked: u64,
+    thumb_got: u64,
     /// The main screen's size, for the Center preview
     screen: [f32; 2],
     /// Window height the layout needed last time
@@ -140,6 +146,7 @@ impl SettingsApp {
             use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
             [GetSystemMetrics(SM_CXSCREEN).max(1) as f32, GetSystemMetrics(SM_CYSCREEN).max(1) as f32]
         };
+        let (thumb_tx, thumb_rx) = thumb_helper(cc.egui_ctx.clone());
         let mut app = SettingsApp {
             s: Settings::load(),
             state: ask_engine(MSG_STATE, 0),
@@ -150,7 +157,10 @@ impl SettingsApp {
             accent,
             thumb: None,
             thumb_for: String::new(),
-            thumb_rx: None,
+            thumb_tx,
+            thumb_rx,
+            thumb_asked: 0,
+            thumb_got: 0,
             screen,
             height: 560.0,
             pos: None,
@@ -161,7 +171,7 @@ impl SettingsApp {
         app.read_position();
         // The preview shows what's on the desktop now
         let at = app.pos.map(|(p, _)| p);
-        app.refresh_thumb(&cc.egui_ctx, at, false);
+        app.refresh_thumb(at, false);
         app
     }
 
@@ -199,7 +209,7 @@ impl SettingsApp {
         self.state = ask_engine(MSG_RELOAD, 0);
     }
 
-    fn set_video(&mut self, ctx: &egui::Context, path: String) {
+    fn set_video(&mut self, path: String) {
         // A new video plays from its start, all of it
         self.apply(|s| {
             s.video = path;
@@ -209,12 +219,12 @@ impl SettingsApp {
         });
         self.pos = None;
         self.duration = 0.0;
-        self.refresh_thumb(ctx, None, false);
+        self.refresh_thumb(None, false);
     }
 
     /// Make the preview: for a new video (unless `again`: then for the same one,
     /// at `at` seconds, after a seek). The old picture stays until the new one is ready.
-    fn refresh_thumb(&mut self, ctx: &egui::Context, at: Option<f64>, again: bool) {
+    fn refresh_thumb(&mut self, at: Option<f64>, again: bool) {
         if self.thumb_for == self.s.video && !again {
             return;
         }
@@ -223,38 +233,34 @@ impl SettingsApp {
         }
         self.thumb_for = self.s.video.clone();
         if self.s.video.is_empty() {
-            self.thumb_rx = None;
+            // (nothing to wait for: a picture still on its way is dropped)
+            self.thumb_got = self.thumb_asked;
             return;
         }
-        let (tx, rx) = channel();
-        let video = self.s.video.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let t = crate::thumb::make(&video, at);
-            let _ = tx.send((video, t));
-            ctx.request_repaint();
-        });
-        self.thumb_rx = Some(rx);
+        self.thumb_asked += 1;
+        let _ = self.thumb_tx.send((self.thumb_asked, self.s.video.clone(), at));
     }
 
-    fn choose_video(&mut self, ctx: &egui::Context) {
+    fn choose_video(&mut self) {
         if let Some(path) = open_dialog(&self.s.video) {
-            self.set_video(ctx, path);
+            self.set_video(path);
         }
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.thumb_rx {
-            if let Ok((video, t)) = rx.try_recv() {
-                self.thumb_rx = None;
-                if video == self.s.video {
-                    if let Some(t) = t {
-                        if self.duration <= 0.0 {
-                            self.duration = t.duration;
-                        }
-                        let img = egui::ColorImage::from_rgba_unmultiplied(t.size, &t.rgba);
-                        self.thumb = Some((ctx.load_texture("thumb", img, TextureOptions::LINEAR), t.video_size, t.duration));
+        while let Ok((id, video, t)) = self.thumb_rx.try_recv() {
+            // (an older request's picture, finished after a newer one was asked for)
+            if id < self.thumb_asked {
+                continue;
+            }
+            self.thumb_got = id;
+            if video == self.s.video {
+                if let Some(t) = t {
+                    if self.duration <= 0.0 {
+                        self.duration = t.duration;
                     }
+                    let img = egui::ColorImage::from_rgba_unmultiplied(t.size, &t.rgba);
+                    self.thumb = Some((ctx.load_texture("thumb", img, TextureOptions::LINEAR), t.video_size, t.duration));
                 }
             }
         }
@@ -271,7 +277,7 @@ impl SettingsApp {
             }
             if !self.recording && self.drag.is_none() {
                 self.s = Settings::load();
-                self.refresh_thumb(ctx, None, false);
+                self.refresh_thumb(None, false);
             }
         }
         // Smooth seek bar while it plays; otherwise just the once-a-second check
@@ -319,7 +325,7 @@ impl eframe::App for SettingsApp {
         // A video dropped on the window
         let dropped = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| !p.as_os_str().is_empty()));
         if let Some(p) = dropped {
-            self.set_video(&ctx, p.to_string_lossy().into_owned());
+            self.set_video(p.to_string_lossy().into_owned());
         }
         let hovering_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
@@ -355,7 +361,7 @@ impl eframe::App for SettingsApp {
         } else {
             let msg = if self.s.video.is_empty() {
                 "Choose a video, or drop one here"
-            } else if self.thumb_rx.is_some() {
+            } else if self.thumb_got < self.thumb_asked {
                 "Loading preview…"
             } else {
                 "No preview for this video"
@@ -365,7 +371,7 @@ impl eframe::App for SettingsApp {
         let edge = if hovering_file { Stroke::new(2.0, accent) } else if r.hovered() { Stroke::new(1.0, BORDER.gamma_multiply(1.6)) } else { Stroke::new(1.0, BORDER) };
         ui.painter().rect_stroke(card, 12.0, edge, StrokeKind::Inside);
         if r.clicked() {
-            self.choose_video(&ctx);
+            self.choose_video();
         }
         y = card.bottom() + 10.0;
 
@@ -417,7 +423,7 @@ impl eframe::App for SettingsApp {
         let bw = ((w - 10.0) * 0.58).round();
         let choose = Rect::from_min_size(pos2(left, y), vec2(bw, 40.0));
         if button(ui, choose, "choose", "Choose video…", Icon::None, true, accent) {
-            self.choose_video(&ctx);
+            self.choose_video();
         }
         let second = Rect::from_min_max(pos2(choose.right() + 10.0, y), pos2(left + w, y + 40.0));
         if self.state == 0 {
@@ -645,7 +651,7 @@ impl SettingsApp {
         // Let go
         if resp.drag_stopped() {
             match self.drag.take() {
-                Some(Drag::Head(t)) => self.seek_to(ctx, t),
+                Some(Drag::Head(t)) => self.seek_to(t),
                 // Right at the start / end means none (the whole video)
                 Some(Drag::LoopStart(t)) => self.apply(|s| s.loop_start = if t < 0.1 { 0.0 } else { t }),
                 Some(Drag::LoopEnd(t)) => self.apply(|s| s.loop_end = if t > dur - 0.1 { 0.0 } else { t }),
@@ -654,7 +660,7 @@ impl SettingsApp {
             self.read_position();
         } else if resp.clicked() {
             if let Some(p) = pointer.filter(|p| handle_at(*p).is_none()) {
-                self.seek_to(ctx, t_of(p.x).clamp(a, b));
+                self.seek_to(t_of(p.x).clamp(a, b));
             }
         }
 
@@ -717,11 +723,11 @@ impl SettingsApp {
     }
 
     /// Move the wallpaper to `t` seconds, and the preview with it
-    fn seek_to(&mut self, ctx: &egui::Context, t: f64) {
+    fn seek_to(&mut self, t: f64) {
         // (1: exactly there, not the nearest keyframe)
         ask_engine_with(MSG_SEEK, (t * 1000.0) as usize, 1);
         self.pos = Some((t, Instant::now()));
-        self.refresh_thumb(ctx, Some(t), true);
+        self.refresh_thumb(Some(t), true);
     }
 
     /// Some screens play and others rest (then each is listed under the
@@ -752,6 +758,33 @@ impl SettingsApp {
         };
         (text.to_owned(), color)
     }
+}
+
+/// A preview request: (request number, video, where; None = the wallpaper's spot)
+type ThumbAsk = (u64, String, Option<f64>);
+/// Its answer: (request number, video, picture)
+type ThumbDone = (u64, String, Option<Thumb>);
+
+/// The preview helper: one background thread making preview pictures, one at a
+/// time. When several requests are waiting (dragging the seek bar again and
+/// again) only the newest is made, so a pile of mpv copies never runs at once.
+fn thumb_helper(ctx: egui::Context) -> (Sender<ThumbAsk>, Receiver<ThumbDone>) {
+    let (ask_tx, ask_rx) = channel::<ThumbAsk>();
+    let (done_tx, done_rx) = channel();
+    std::thread::spawn(move || {
+        while let Ok(mut job) = ask_rx.recv() {
+            while let Ok(newer) = ask_rx.try_recv() {
+                job = newer;
+            }
+            let (id, video, at) = job;
+            let t = crate::thumb::make(&video, at);
+            if done_tx.send((id, video, t)).is_err() {
+                break;
+            }
+            ctx.request_repaint();
+        }
+    });
+    (ask_tx, done_rx)
 }
 
 /// Which screens play and which rest (see `MSG_SCREENS`), left to right.

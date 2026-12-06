@@ -14,7 +14,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, Ordering};
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, GetStockObject, MonitorFromWindow, BLACK_BRUSH, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONULL,
 };
@@ -406,7 +406,8 @@ impl Engine {
         }
         self.host = host;
         let class = wide(VIDEO_CLASS);
-        let paused = self.paused_for(false);
+        // A screen already covered starts paused (it doesn't play for a moment first)
+        let covered = if self.settings.pause_when_covered { covered_screens() } else { Vec::new() };
         let span = self.span(now);
         self.playing = self.settings.video.clone();
         for rect in desktop::monitors() {
@@ -431,12 +432,11 @@ impl Engine {
             if window.is_null() {
                 continue;
             }
-            let player = Player::new(window, &self.settings.video, self.settings.scale, paused, span);
-            self.screens.push(Screen { rect, window, player, covered: false });
+            let c = covered.iter().any(|&m| same_rect(m, rect));
+            let player = Player::new(window, &self.settings.video, self.settings.scale, self.paused_for(c), span);
+            self.screens.push(Screen { rect, window, player, covered: c });
         }
         self.sync_hooks();
-        self.find_covered();
-        self.apply_pause();
         self.update_tip();
     }
 
@@ -904,8 +904,14 @@ fn covered_screens() -> Vec<RECT> {
             if GetMonitorInfoW(mon, &mut info) == 0 {
                 return 1;
             }
+            // The window's visible edges: its rectangle also counts an invisible
+            // ~7 px resize border, so a window a little short of the screen's
+            // edges would look like it covers it
             let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            GetWindowRect(w, &mut r);
+            let size = std::mem::size_of::<RECT>() as u32;
+            if DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut r as *mut RECT as *mut _, size) != 0 {
+                GetWindowRect(w, &mut r);
+            }
             let m = info.rcMonitor;
             let full = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
             if (full || IsZoomed(w) != 0) && !f.screens.iter().any(|&s| same_rect(s, m)) {

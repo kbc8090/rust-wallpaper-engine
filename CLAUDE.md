@@ -65,7 +65,9 @@ https://github.com/kbc8090/rust-mediaplayer (same build setup and habits).
   ("Main", others named by side: `desktop::screen_names`) under the video's
   name when some play and others rest (MSG_SCREENS: 2 bits per monitor, matched by rectangle; Kyle picked this, "B",
   over a pill per screen); the header pill then says "Playing on 1 of 2". Not only the foreground one: Kyle had full-screen browsers on both
-  monitors and the unfocused one kept playing (20% GPU). Skipped: minimized,
+  monitors and the unfocused one kept playing (20% GPU). A window's visible edges count
+  (DWMWA_EXTENDED_FRAME_BOUNDS), not its ~7 px invisible resize border. On
+  a rebuild, covered screens start paused. Skipped: minimized,
   cloaked (DWM), click-through (WS_EX_TRANSPARENT), see-through layered and
   tool windows, the shell's own windows, ours.
 - **Pause when locked or the screens are off** (Kyle's ask, Dec 2026):
@@ -110,7 +112,9 @@ https://github.com/kbc8090/rust-mediaplayer (same build setup and habits).
   script (not in the repo); `assets/icon.ico` has 16–256 px.
 - **Preview:** `thumb.rs` has mpv save one frame (where the wallpaper is
   now, or 10% in) as a PNG with `vo=image` in a temp folder, deleted
-  straight after.
+  straight after. One helper thread (`thumb_helper`) makes them one at a time and
+  only the newest waiting request, so scrubbing never starts a pile of mpv
+  copies.
 - `build.rs`: icon (resource id 1, also the tray icon) and the libmpv
   delay-load, as in the media player.
 - `.github/workflows/build.yaml`: downloads the newest libmpv (SourceForge,
