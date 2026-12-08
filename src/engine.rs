@@ -351,8 +351,12 @@ impl Engine {
     }
 
     /// Where the first screen's video is now (seconds)
+    /// Where the video is: on a screen that plays if there is one (a resting
+    /// screen's video stands still, and the seek bar would keep jumping back
+    /// to it), else on the main screen
     fn position(&self) -> Option<f64> {
-        self.screens.iter().find_map(|s| s.player.as_ref()?.position())
+        let playing = self.screens.iter().filter(|s| !self.paused_for(s.covered));
+        playing.chain(&self.screens).find_map(|s| s.player.as_ref()?.position())
     }
 
     fn duration(&self) -> Option<f64> {
